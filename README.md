@@ -280,11 +280,11 @@ that ground is speech; a split half inherits its parent's gaps (also a half cut 
 saved); a turn deleted and brought back with Undo gets its speech back, because the work file keeps the speech of recently
 deleted turns (`removed`, forgotten on the next page load, never exported); a turn added on the page is speech throughout.
 
-Known limits: `segments` in `final.json` are the turns, so `corpus validate` (which recomputes overlap from the turns'
-edges) reports `overlap_flag_mismatch` warnings on a turn whose pause holds another speaker's speech; QA on the page
-checks the flags against `speech` instead and does not show them. `pilot-report`'s VAD recall and agreement measures
-also read the turns' edges (the gaps inside a turn count as speech there); reading `speech` is a change for the HAI001
-`corpus` package. `language` is always `ja` with no spans.
+Known limits: `segments` in `final.json` are the turns. A HAI001 `corpus` that does not read `speech` (before
+[HAI001-dataset#5](https://github.com/human-ai-lab/HAI001-dataset/pull/5)) recomputes overlap from the turns' edges: its
+`corpus validate` reports `overlap_flag_mismatch` warnings on a turn whose pause holds another speaker's speech, and its
+overlap statistics, VAD recall and agreement count the gaps inside a turn as speech. QA on the page checks the flags
+against `speech` and does not show them, with either corpus version. `language` is always `ja` with no spans.
 
 ## Project layout
 

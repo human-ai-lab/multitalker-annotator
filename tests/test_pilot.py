@@ -419,6 +419,10 @@ def test_with_the_real_corpus_package(tmp_path, monkeypatch):
     P.save(pil, meta_of(sdir), {"rev": 0, "segments": opened(sdir, pil)["transcript"]["segments"]}, overlap, have_of(sdir))
     assert [g["overlap"] for g in exported(pil)["segments"]] == [False, False]
     assert not [i for i in P.qa(pil, validate, overlap) if i["code"].startswith("overlap")]
+    if hasattr(overlap, "activity"):   # a corpus that reads the `speech` array: the export, as it is, agrees with the page
+        final = exported(pil)
+        assert not [i.code for i in validate.validate_session(final) if i.code.startswith(("overlap", "speech", "bad_speech"))]
+        assert overlap.stats(overlap.activity(final))["overlap_ratio"] == 0
 
 
 # ---------------- work, exports and drafts made before these checks existed ----------------
