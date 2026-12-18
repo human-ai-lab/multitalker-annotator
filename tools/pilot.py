@@ -307,7 +307,7 @@ def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[
 
     A turn that existed before (or is a split-off half of one: `parents[new id]` lists the ids it came from, nearest
     first; or one that was deleted and has been brought back by Undo: `removed[id]`) keeps the speech it had inside
-    its new edges; what it gained at its edges, where no turn of that device was before, is speech (it was dragged
+    its new edges (also ground it was pulled in from and is now stretched back over: `removed[id]` again); what it gained at its edges, where no turn of that device was before, is speech (it was dragged
     out over it); pauses inside it stay pauses. A turn with no ancestor (added on the page) is speech throughout.
     Merging two turns keeps the stretch between them a pause."""
     old = {g["id"]: g for g in prev_turns}
@@ -322,9 +322,10 @@ def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[
             kind, anc = found if found else (None, None)
             if anc is not None and anc["device"] == d:
                 known, speech = cover, ps
-                if kind == "gone":   # its own old ground is known ground (not shared with other turns: that would hand
-                    known = cover + [[anc["start"], anc["end"]]]    # this turn's pauses to a neighbour dragged over them)
-                    speech = anc["speech"]
+                memo = anc if kind == "gone" else removed.get(g["id"])   # a deleted turn, or ground this turn was pulled in from
+                if memo is not None and memo["device"] == d:             # its own old ground is known ground, with its pauses (not
+                    known = cover + [[memo["start"], memo["end"]]]       # shared with other turns: that would hand this turn's
+                    speech = memo["speech"] if kind == "gone" else ps + memo["speech"]   # pauses to a neighbour dragged over them)
                 gained = [x for x in _subtract(g["start"], g["end"], known)
                           if x[0] <= g["start"] + 1e-9 or x[1] >= g["end"] - 1e-9]   # ground the edge was dragged over
                 parts += _clip(speech, g["start"], g["end"]) + gained
@@ -335,16 +336,27 @@ def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[
 
 
 def update_removed(prev_turns: list[dict], prev_speech: dict, new_turns: list[dict], removed: dict, keep: bool) -> dict:
-    """The deleted turns an Undo could still bring back, with the speech each had. Kept while it is the same page load
-    (`keep`): a new page load starts with an empty undo stack. An entry goes when its turn is back, and the oldest go
-    when there are too many. Work file only: never exported."""
-    now = {g["id"] for g in new_turns}
-    out = {k: v for k, v in (removed if keep else {}).items() if k not in now and _removed_entry(v)}
+    """The speech an Undo could still bring back: of deleted turns, and of the ground a turn was pulled in from.
+
+    Kept while it is the same page load (`keep`): a new page load starts with an empty undo stack. An entry is by turn id,
+    with the span it covers and the speech (pauses included) inside it; pulling a turn's edge in twice adds up. It goes
+    when the turn is back over all of that ground, and the oldest go when there are too many. Work file only: never exported."""
+    now = {g["id"]: g for g in new_turns}
+    out = {k: v for k, v in (removed if keep else {}).items() if _removed_entry(v)}
+    for k in [k for k in out if k in now and now[k]["device"] == out[k]["device"]
+              and now[k]["start"] <= out[k]["start"] + 1e-9 and now[k]["end"] >= out[k]["end"] - 1e-9]:
+        del out[k]   # back over everything it had
     for g in prev_turns:
-        if g["id"] not in now:
-            out.pop(g["id"], None)
-            out[g["id"]] = {"device": g["device"], "start": g["start"], "end": g["end"],
-                            "speech": [[round(a, 3), round(b, 3)] for a, b in _clip(prev_speech.get(g["device"], []), g["start"], g["end"])]}
+        n = now.get(g["id"])
+        if n is not None and n["device"] == g["device"] and n["start"] <= g["start"] + 1e-9 and n["end"] >= g["end"] - 1e-9:
+            continue   # not pulled in
+        mine = [[round(a, 3), round(b, 3)] for a, b in _clip(prev_speech.get(g["device"], []), g["start"], g["end"])]
+        e = _removed_entry(out.pop(g["id"], None))   # popped and put back last: the newest entry is the last
+        if e is not None and e["device"] == g["device"]:
+            out[g["id"]] = {"device": g["device"], "start": min(e["start"], g["start"]), "end": max(e["end"], g["end"]),
+                            "speech": [[round(a, 3), round(b, 3)] for a, b in _merge(e["speech"] + mine)]}
+        else:
+            out[g["id"]] = {"device": g["device"], "start": g["start"], "end": g["end"], "speech": mine}
     return dict(list(out.items())[-MAX_REMOVED:])
 
 

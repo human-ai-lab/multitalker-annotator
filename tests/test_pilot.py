@@ -634,3 +634,60 @@ def test_a_legacy_work_file_without_removed_still_saves(tmp_path):
     doc.pop("removed")
     pil.work.write_text(json.dumps(doc))
     assert page_save(sdir, pil, [g for g in segs if g is not t1], rev, W) == rev + 1
+
+
+# ---------------- Undo of saved boundary edits ----------------
+def edge_edit(tmp_path, **edit):
+    """spk1's turn 1-6 (speech 1-3, 3.5-6) pulled in by `edit`, saved; returns what is needed to put it back."""
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    t1.update(edit)
+    return sdir, pil, segs, t1, page_save(sdir, pil, segs, rev, W)
+
+
+def test_undo_of_a_saved_shortening_restores_the_pause(tmp_path):
+    sdir, pil, segs, t1, rev = edge_edit(tmp_path, end=2.0)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 2]]
+    t1["end"] = 6.0                                                           # Undo: the same turn, edges as they were
+    rev = page_save(sdir, pil, segs, rev, W)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+    assert all(g["overlap"] is False for g in exported(pil)["segments"])      # spk2 is still inside the pause
+    assert P.load_work(pil)["removed"] == {}                                  # nothing left to remember
+
+
+def test_undo_of_a_saved_start_move_and_of_two_edits(tmp_path):
+    sdir, pil, segs, t1, rev = edge_edit(tmp_path, start=3.6)                  # the start dragged in past the pause
+    assert P.load_work(pil)["speech"]["spk1"] == [[3.6, 6]]
+    t1["end"] = 4.0                                                           # and then the end
+    rev = page_save(sdir, pil, segs, rev, W)
+    t1["end"] = 6.0                                                           # Undo twice, one save in between
+    rev = page_save(sdir, pil, segs, rev, W)
+    t1["start"] = 1.0
+    rev = page_save(sdir, pil, segs, rev, W)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+
+
+def test_a_pulled_in_edge_stretched_past_what_it_had_gets_speech_beyond_it(tmp_path):
+    sdir, pil, segs, t1, rev = edge_edit(tmp_path, end=2.0)
+    t1["end"] = 8.0
+    page_save(sdir, pil, segs, rev, W)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 8]]           # old pauses kept; new ground is speech
+
+
+def test_a_new_page_load_forgets_pulled_in_ground(tmp_path):
+    sdir, pil, segs, t1, rev = edge_edit(tmp_path, end=2.0)
+    rev = page_save(sdir, pil, segs, rev, {"writer": "page2"})                 # a reload: no undo stack to restore from
+    assert P.load_work(pil)["removed"] == {}
+    t1["end"] = 6.0
+    page_save(sdir, pil, segs, rev, {"writer": "page2"})
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 6]]                     # ground dragged over: speech, as before
+
+
+def test_removed_entries_add_up_and_leave_when_the_turn_is_back():
+    prev = [{"id": "a", "device": "d", "start": 0, "end": 10}]
+    ps = {"d": [[0, 2], [4, 10]]}
+    once = P.update_removed(prev, ps, [{"id": "a", "device": "d", "start": 0, "end": 6}], {}, keep=True)
+    assert once == {"a": {"device": "d", "start": 0, "end": 10, "speech": [[0, 2], [4, 10]]}}
+    ps2 = {"d": [[0, 2], [4, 6]]}
+    twice = P.update_removed([{"id": "a", "device": "d", "start": 0, "end": 6}], ps2, [{"id": "a", "device": "d", "start": 0, "end": 3}], once, keep=True)
+    assert twice["a"] == {"device": "d", "start": 0, "end": 10, "speech": [[0, 2], [4, 10]]}       # the first memory is not lost
+    assert P.update_removed([{"id": "a", "device": "d", "start": 0, "end": 3}], ps2, [{"id": "a", "device": "d", "start": 0, "end": 10}], twice, keep=True) == {}
