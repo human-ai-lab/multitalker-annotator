@@ -134,13 +134,17 @@ const unrated = (s, keys) => keys.every((k) => (isFlag(k) ? !s[k] : s[k] == null
 // ---- emotion ----
 // Every segment has one. It starts as what the speaker had tapped during most of the segment while
 // recording (neutral when nothing was tapped) and from then on it is the annotator's to change.
+// "Most" is the longest TOTAL time per emotion (two 2 s stretches beat one 3 s stretch); a tie goes to the emotion
+// tapped first in the segment, then to the lower id. Same rule as _emotion_for in tools/annotate.py.
 function tappedEmotion(device, start, end) {
-  let best = DEFAULT_EMOTION, most = 0;
+  const total = {}, first = {};
   for (const [a, b, emo] of trackOf(device)?.emotions ?? []) {
     const ov = Math.min(end, b) - Math.max(start, a);
-    if (ov > most) { most = ov; best = emo; }
+    if (ov > 1e-9) { total[emo] = (total[emo] ?? 0) + ov; first[emo] = Math.min(first[emo] ?? Infinity, Math.max(start, a)); }
   }
-  return best;
+  const key = (k) => Math.round(total[k] * 1e6);
+  const emos = Object.keys(total).sort((x, y) => key(y) - key(x) || first[x] - first[y] || (x < y ? -1 : x > y ? 1 : 0));
+  return emos[0] ?? DEFAULT_EMOTION;
 }
 // An id that is no longer in emotions.js is kept as it is and shown by its id.
 const emoOf = (id) => PKIND[id] || EMO[id] || { id, en: id, ja: "", emoji: "", color: css.muted };
@@ -194,8 +198,8 @@ async function showPicker(error) {
     a.querySelector(".muted").textContent = [when, s.duration != null ? fmt(s.duration, 0) : "", s.tracks.join(", "),
       s.timeline === "aligned" ? "aligned" : ""].filter(Boolean).join(" · ");
     const flag = a.querySelector(".flag");
-    flag.textContent = s.segments ? `${s.done} / ${s.segments}` : "not started";
-    flag.classList.toggle("ok", s.segments > 0 && s.done === s.segments);
+    flag.textContent = s.unreadable ? "transcript unreadable" : s.segments ? `${s.done} / ${s.segments}` : "not started";
+    flag.classList.toggle("ok", !s.unreadable && s.segments > 0 && s.done === s.segments);
     return a;
   }));
 }
@@ -228,7 +232,11 @@ async function openSession() {
   showTapped = tracks.some((x) => x.emotions.some((e) => e[2] !== DEFAULT_EMOTION));
   laneH = EMO_H + (tracks.length <= 2 ? 120 : tracks.length <= 4 ? 92 : 72);
 
-  if (!tracks.length) banner("No audio was found in this session.");
+  const hidden = Object.entries(info.hidden || {});
+  if (hidden.length) {  // the server keeps these on every save; the page just cannot show a segment without its track
+    banner("No audio for " + hidden.map(([d, n]) => `${d} (${n} segment${n === 1 ? "" : "s"})`).join(", ") +
+      ": their transcript is kept as it is and comes back when the audio does.");
+  } else if (!tracks.length) banner("No audio was found in this session.");
   else if (info.timeline === "raw" && tracks.length > 1) {
     banner("These tracks are not aligned yet, so each one starts at its own zero. Run tools.align first: " +
       "a transcript made now stays on the unaligned tracks.");
@@ -1201,6 +1209,7 @@ function split(s) {
   const b = newSeg(s.device, +t.toFixed(3), s.end, s.emotion);
   for (const k of RATINGS) b[k] = s[k];   // both halves keep the ratings, like the emotion; change either one after
   b.flag = s.flag;
+  b.from = s.id;   // pilot mode: the new half inherits the parent's speech intervals, not the whole span
   s.reviewed = b.reviewed = false;  // the boundaries changed: both halves still have to be reviewed
   s.end = b.start;
   if (caret != null) {  // the text is cut at the cursor; the readings are drafted again for both halves
