@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transcribe</title>
+<link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/annotate.css">
+</head><body class="an">
+<div id="msgs"></div>
+
+<!-- session list (no ?s= in the address) -->
+<main id="picker" hidden>
+  <header class="top"><h1>Transcribe</h1></header>
+  <div id="sessions"></div>
+  <p id="noSessions" class="muted center" hidden>No recorded sessions yet.</p>
+</main>
+
+<!-- editor -->
+<div id="editor" hidden>
+  <header class="an-top">
+    <a class="an-back" href="/annotate">‹ Sessions</a>
+    <h1 id="title"></h1>
+    <span id="progress" class="muted"></span>
+    <span class="grow"></span>
+    <span id="saveState" class="muted"></span>
+    <button class="ghost small" id="keysBtn">Shortcuts</button>
+  </header>
+  <div id="banner" class="banner" hidden></div>
+  <div id="hint" class="banner info" hidden></div>
+
+  <!-- pilot mode only (tools/pilot.py): the three tasks, the timer for timelog.csv, task tools, QA -->
+  <div id="pilotBar" class="an-pilot" hidden>
+    <div class="seg" id="pTasks"></div>
+    <span class="an-timer"><b id="pClock">0:00</b>
+      <button class="small" id="pStart">Start</button>
+      <button class="ghost small" id="pStop" disabled title="Write this block to timelog.csv and reset the timer">Stop &amp; log</button></span>
+    <label class="an-check" title="The first 30 min of annotator work on the first session is training: not logged"><input type="checkbox" id="pTrain"> Training (not logged)</label>
+    <input id="pNote" placeholder="note for the log (optional)" maxlength="200">
+    <span id="pLogged" class="muted"></span>
+    <div id="pTools" class="an-ptools"></div>
+  </div>
+  <div id="qaPanel" class="an-qa" hidden></div>
+
+  <div class="an-bar">
+    <button id="play" class="small an-play" title="Play / pause (Space)">▶</button>
+    <span id="clock" class="an-clock">0:00.0</span>
+    <label>Speed
+      <select id="speed">
+        <option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option>
+        <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+      </select></label>
+    <div class="seg" id="listen" hidden title="What you hear: the selected speaker's own microphone, or everyone mixed">
+      <button data-listen="track" class="on">Speaker</button><button data-listen="mix">Mix</button></div>
+    <label class="an-check"><input type="checkbox" id="loop"> Loop segment</label>
+    <span class="grow"></span>
+    <label class="an-check" title="Show the yomigana, pitch and romaji lines under each text"><input type="checkbox" id="scripts3"> よみ・Romaji</label>
+    <label class="an-check" id="sideToggle" title="Show the face video and the affective, cognitive and social ratings next to the list"><input type="checkbox" id="sideOn" checked> Face・Affect</label>
+    <button class="ghost small" id="draftBtn" title="Find the speech in each track and mark it as segments">Auto-segment</button>
+    <button class="ghost small" id="undoBtn" disabled>Undo</button>
+    <div class="seg" title="Zoom (or Ctrl/⌘ + scroll)">
+      <button id="zoomOut" aria-label="Zoom out">−</button><button id="zoomFit">Fit</button><button id="zoomIn" aria-label="Zoom in">＋</button></div>
+  </div>
+
+  <div class="an-main">
+    <div class="an-col">
+      <div class="an-tl">
+        <div id="gutter"></div>
+        <div id="scroller"><div id="spacer"><canvas id="cv"></canvas><div id="ph"></div></div></div>
+      </div>
+      <div class="an-filter chips" id="filter" hidden></div>
+      <div id="list"></div>
+    </div>
+    <!-- face video of the selected speaker + affective, cognitive and social ratings of the selected segment
+         (not in pilot mode). The scales and yes/no flags are built by annotate.js (RATING_SCALES). -->
+    <aside id="side" hidden>
+      <section class="an-card" id="faceCard">
+        <div class="an-card-h"><b>Face</b><span id="faceWho" class="muted grow"></span></div>
+        <div class="an-face"><video id="face" muted playsinline preload="auto"></video>
+          <p id="faceNone" class="muted"></p></div>
+      </section>
+      <section class="an-card" id="affCard">
+        <div class="an-card-h"><b>Affect</b><span id="affWho" class="muted grow"></span>
+          <button class="ghost small an-clear" data-dim="affect" title="Remove this segment's valence and arousal">Clear</button></div>
+        <svg id="agrid" viewBox="-14 -10 128 124" role="img" aria-label="Affect Grid: valence across, arousal up"></svg>
+        <p id="affVal" class="muted"></p>
+      </section>
+      <section class="an-card" id="cogCard">
+        <div class="an-card-h"><b>Cognitive</b><span class="muted grow">認知</span>
+          <button class="ghost small an-clear" data-dim="cognitive" title="Remove this segment's cognitive ratings">Clear</button></div>
+        <div class="an-scales" data-dim="cognitive"></div>
+      </section>
+      <section class="an-card" id="socCard">
+        <div class="an-card-h"><b>Social</b><span class="muted grow">対人</span>
+          <button class="ghost small an-clear" data-dim="social" title="Remove this segment's social ratings">Clear</button></div>
+        <div class="an-scales" data-dim="social"></div>
+      </section>
+    </aside>
+  </div>
+</div>
+
+<dialog id="keys">
+  <h2>Shortcuts</h2>
+  <h3>While typing</h3>
+  <dl>
+    <dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>Next / previous segment, and play it</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Pause, or play this segment again (resumes a little before where it stopped)</dd>
+    <dt><kbd>Shift</kbd>+<kbd>Esc</kbd></dt><dd>Play this segment from its start</dd>
+    <dt><kbd>Tab</kbd></dt><dd>Next line (漢字 → よみ → 高低 → romaji)</dd>
+  </dl>
+  <h3>On the pitch line (高低)</h3>
+  <dl>
+    <dt><kbd>L</kbd> <kbd>H</kbd> <kbd>D</kbd></dt><dd>Low / high / devoiced for this mora, then on to the next</dd>
+    <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Previous / next mora (<kbd>↑</kbd> high, <kbd>↓</kbd> low)</dd>
+    <dt>Click a box</dt><dd>Change it: L → H → D</dd>
+    <dt><kbd>＊</kbd> in the よみ</dt><dd>Same as D: し＊ is devoiced, written shI in the romaji</dd>
+  </dl>
+  <h3>Outside a text box</h3>
+  <dl>
+    <dt><kbd>Space</kbd></dt><dd>Play / pause</dd>
+    <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Back / forward 2 s (with <kbd>Shift</kbd>: 0.5 s)</dd>
+    <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Previous / next segment</dd>
+    <dt><kbd>Enter</kbd></dt><dd>Type in the selected segment</dd>
+    <dt><kbd>R</kbd></dt><dd>Pilot mode: mark the selected flagged turn reviewed</dd>
+    <dt><kbd>Alt</kbd>+<kbd>F</kbd> / <kbd>Alt</kbd>+<kbd>B</kbd></dt><dd>Pilot mode: wrap the selection in (F …) filler / (B …) backchannel</dd>
+    <dt><kbd>S</kbd></dt><dd>Split the selected segment at the playhead</dd>
+    <dt><kbd>M</kbd></dt><dd>Merge it with the next one of the same speaker</dd>
+    <dt><kbd>1</kbd> … <kbd>8</kbd></dt><dd>Set its emotion: Neutral, Happy, Sad, … in the order of the list in each row</dd>
+    <dt>Click the Affect Grid</dt><dd>Set its valence (across) and arousal (up) at once; click again to move it</dd>
+    <dt>Click a number on a scale</dt><dd>Rate the selected segment 1–9; click the same number again to remove it</dd>
+    <dt><kbd>Delete</kbd></dt><dd>Delete the selected segment</dd>
+    <dt><kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Z</kbd></dt><dd>Undo</dd>
+    <dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Zoom</dd>
+  </dl>
+  <h3>On the waveform</h3>
+  <dl>
+    <dt>Click</dt><dd>Move the playhead; click a segment to select it</dd>
+    <dt>Drag on empty space</dt><dd>Mark a new segment</dd>
+    <dt>Drag a segment edge</dt><dd>Adjust where it starts or ends</dd>
+    <dt>Double-click a segment</dt><dd>Play it and type</dd>
+  </dl>
+  <form method="dialog"><button class="small">Close</button></form>
+</dialog>
+
+<script type="module" src="/static/annotate.js"></script>
+</body></html>

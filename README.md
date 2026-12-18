@@ -1,0 +1,242 @@
+# multitalker-annotator
+
+A browser page for annotating multi-speaker recordings: a playable waveform per speaker, speech segments you
+can drag, and for each segment the text (漢字, よみがな, romaji), the pitch accent, an emotion and optional
+ratings. It also has a pilot mode with three annotation tasks for the HAI001 pilot. Everything runs on your
+own laptop; nothing is uploaded.
+
+It works on the sessions made by the recorder,
+[human-ai-lab/multitalker-recorder-annotator](https://github.com/human-ai-lab/multitalker-recorder-annotator)
+(several iPads recorded at once, aligned to the sample). Keep the recorder next to this repo, or pass the
+session folder explicitly.
+
+## Setup
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m tools.annotate ../multitalker-recorder-annotator/recordings/<session>
+```
+
+Python 3 (developed with 3.14). No certificate, no iPads and no recording server are needed.
+
+> **Moved:** the recorder's server used to serve this page at `https://<laptop-ip>:8443/annotate`. That route is
+> gone; this launcher (`http://127.0.0.1:8765/annotate`) is now the only way in.
+
+## Before you annotate a session
+
+Aligning and the speech drafts belong to the recording side. Run them **in the recorder repo**
+(`../multitalker-recorder-annotator`), then point the annotator at the session:
+
+```bash
+cd ../multitalker-recorder-annotator
+.venv/bin/python -m tools.align      recordings/<session>   # align tracks, correct clock drift
+.venv/bin/python -m tools.draft_rttm recordings/<session>   # draft speech + overlap regions
+.venv/bin/python -m tools.utterances recordings/<session>   # attach emotion taps to speech segments (optional)
+```
+
+This repo carries copies of `tools/draft_rttm.py` and `tools/utterances.py` (Auto-segment uses their code, and
+you can run them from here too). The annotator reads `session.json`, `aligned/*.wav`, `aligned/draft.rttm`,
+`aligned/utterances.tsv`, `aligned/emotions.tsv` and `aligned/video.json` from the session folder.
+
+`static/emotions.js` is also a copy of the recorder's file. Emotion ids are written into `session.json` by the
+recorder and into `transcript.json` here, so **keep the two files identical**.
+
+## Transcribing
+
+A browser page for writing down what each speaker said, next to a playable waveform of their own microphone.
+
+![The transcription page: one waveform per speaker at the top, and below it the speech segments with their four lines](docs/annotate-editor.png)
+
+### Starting it from the command line
+
+```bash
+.venv/bin/python -m tools.annotate recordings/<session>    # open one session
+.venv/bin/python -m tools.annotate                         # list the sessions in recordings/ and pick one
+.venv/bin/python -m tools.annotate /path/to/sessions       # the same, for sessions kept in another folder
+```
+
+The command prints the address, opens it in your browser (`http://127.0.0.1:8765/annotate`) and keeps
+running until you press Ctrl+C. It runs on the laptop only and needs no certificate and no iPads.
+
+| Option | What it does |
+|---|---|
+| `--port 9000` | use another port (default 8765), for example when 8765 is already in use |
+| `--no-open` | do not open the browser; open the printed address yourself |
+
+For a session with several devices, align it first (in the recorder repo, see above) so that every speaker is on
+the same timeline and Auto-segment can tell the speakers apart. Without a path the command looks in `./recordings`,
+then in `../multitalker-recorder-annotator/recordings`.
+
+The よみ and romaji drafts need the `fugashi` and `unidic-lite` packages (about 250 MB). They are in
+`requirements.txt`; if your `.venv` is older than this page, run `.venv/bin/pip install -r requirements.txt`
+again. Without them the page still works and you type the よみ yourself.
+
+### The four lines
+
+The page shows one waveform per device and, below it, the list of speech segments. Each segment has four
+lines:
+
+![One segment: the text, its reading with ＊ after the devoiced morae, one pitch box per mora, and the romaji](docs/annotate-lines.png)
+
+| Line | What goes in it | Example |
+|---|---|---|
+| **漢字** | what was said, as normally written | 学生でした。 |
+| **よみ** | the reading in hiragana, with a space between words; `＊` after a mora marks a devoiced vowel | がく＊せい でし＊た。 |
+| **高低** | pitch accent, one box per mora of the よみ: `L` low, `H` high, `D` devoiced (and low) | `LDHH HDL` |
+| **Romaji** | Hepburn, long vowels spelled out; a devoiced vowel is a capital | gakUsei deshIta. |
+
+You only type the first line. When you leave it, the よみ and romaji lines are drafted for you, and you
+correct them where the reading is wrong (names and words like 私 or 日本 are common cases). A line you
+corrected by hand is not overwritten when you edit the text again; **↻ よみ** rewrites both lines on purpose.
+Correcting the よみ line updates the romaji. A line gets an orange edge when something is left over in it
+(kanji or digits in the よみ, non-Latin characters in the romaji). Switch **よみ・Romaji** off in the toolbar to
+type plain text only, for example for English.
+
+The pitch line is filled in by hand. It always has exactly as many boxes as the よみ has morae (きょ, ん, っ and
+ー each count as one). Click a box to step through L → H → D, or put the cursor in the line and type the
+letters one after another (`LHHLL…`); ← and → move between morae. High boxes sit high and low boxes sit low,
+so the line reads as the pitch contour. When you edit the よみ, the morae that did not change keep their
+marks and new ones start empty (saved as `_`).
+
+Devoicing is one fact written three ways, and the page keeps them in step: `＊` in the よみ, `D` in the pitch
+line, a capital vowel in the romaji. Set any one of them and the other two follow, as long as the romaji is
+still the automatic draft.
+
+### Working through a session
+
+1. **Auto-segment** marks the speech in every track that has no segments yet. It uses `aligned/utterances.tsv`
+   if you ran `tools.utterances`, else `aligned/draft.rttm`, else the pauses in each track. For several
+   speakers, run `tools.align` and `tools.draft_rttm` first: pauses alone cannot tell a speaker from the
+   neighbour's voice in their microphone.
+2. Fix the segments on the waveform: drag an edge to move it, drag on empty space to add one, and use
+   **Split**, **Merge ↓** and **Delete** in the list. **Undo** takes back any of these.
+3. Type. **Enter** goes to the next segment and plays it, **Esc** pauses or replays the current one. The
+   **Shortcuts** button lists the rest.
+
+With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
+
+### Emotions
+
+Every segment has one emotion. It starts as the emotion the speaker had tapped during most of the segment
+while recording, or Neutral when nothing was tapped, and you can change it:
+
+- pick another one from the list in the segment's row, or
+- select the segment and press **1** to **8** (the order of the list, which is the order in
+  `static/emotions.js`).
+
+On the waveform a segment is drawn in the colour of its emotion from its start to its end: a solid span with
+the emotion's name in the band above the waveform, and a lighter fill over the waveform itself. When the
+emotion changes inside a segment, **Split** it there and set the two halves.
+
+What the participant tapped is never rewritten. It stays in `session.json` (and `aligned/emotions.tsv`) and
+shows as a thin strip along the bottom of the lane, so you can compare it with the labels you set.
+
+### Face video and ratings
+
+The panel on the right (switch it with **Face・Affect** in the toolbar) shows the face video and three rating cards:
+
+- **Face**: the selected speaker's face video, muted and following the playhead (playing, paused or after a
+  seek). It appears when the session has face video and was aligned with `tools.align`, which writes
+  `aligned/video.json`. The first time a video is opened the page may take a few seconds: the server makes a
+  copy that browsers can seek in quickly (in `aligned/.cache/`, the picture is not re-encoded).
+- **Affect** (affective states): click the **Affect Grid** (after Russell's affect grid) once to set
+  **valence** (across: 1 unpleasant … 9 pleasant) and **arousal** (up: 1 sleepy … 9 aroused) together. The four
+  corners are Tense · Angry, Excited · Happy, Sad · Bored and Calm · Relaxed, and the middle (5, 5) is neutral.
+- **Cognitive** (認知): **engagement** (1 disengaged … 9 engaged; includes attention), **cognitive load**
+  (1 effortless … 9 high mental effort) and **certainty** (1 uncertain … 9 confident), plus two yes/no
+  switches, **Confused** and **Drowsy**.
+- **Social** (対人): **dominance** (1 submissive … 9 dominant: how the speaker acts toward the others, leading
+  and interrupting or deferring and following), **rapport** (1 cold, distant … 9 warm, connected) and
+  **politeness** (1 blunt, rude … 9 very polite).
+
+All of them rate the selected segment and all are optional. Click a number to set a scale and the same
+number again to remove it; each card's **Clear** removes that card's ratings. A rated segment shows them in
+its row, affective · cognitive · social, e.g. `V7 A3 · E6 L4 confused · D5 R6 P7` (V valence, A arousal,
+E engagement, L cognitive load, C certainty, D dominance, R rapport, P politeness).
+
+The ratings are separate from the emotion label: rate either one, or both. Split gives both halves the
+same ratings; Undo takes back a rating like any other edit.
+
+### What it saves
+
+Everything is saved as you type, in `aligned/` if the session is aligned and in the session folder otherwise:
+
+- `transcript.tsv`: `speaker, device, start_s, end_s, dur_s, emotion, text, kana, pitch, romaji, valence,
+  arousal, engagement, cognitive_load, certainty, confused, drowsy, dominance, rapport, politeness`. The
+  columns of `utterances.tsv` plus the four lines and the ratings; `emotion` is the segment's emotion as set
+  on the page. `pitch` has one letter per mora, grouped like the words in `kana`. A scale nobody set is
+  empty; `confused` and `drowsy` are `1` when switched on, otherwise empty.
+- `transcript.json`: the same segments, which the page loads again next time.
+
+Align a session before you transcribe it. A transcript made on the unaligned tracks stays in the session
+folder and is not moved onto the aligned timeline.
+
+To see the drafted よみ and romaji for a sentence without opening the page:
+
+```bash
+.venv/bin/python -m tools.reading "今日は東京へ行きます。"
+# きょう は とうきょう へ いきます。
+# kyou wa toukyou e ikimasu.
+```
+
+## Pilot mode (three tasks, for the HAI001 pilot)
+
+The same page can run the pilot's annotation tasks (segmentation review, transcription, QA) on top of the files
+of the HAI001-dataset `corpus` package, instead of the four-line Japanese editor:
+
+```bash
+python -m corpus vad session.json -o PILOT/P1/vad.json        # segments + crosstalk_suspect flags (HAI001 repo)
+# ASR first draft. One-time setup for either engine: uv pip install -p .venv -r requirements-ai.txt
+# ASR first draft (faster-whisper) on the merged turns, written once to PILOT/P1/draft.json before anyone edits:
+.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --model large-v3 --language ja
+# or, Japanese only, no GPU, ~15x faster: the sherox toolkit's (github.com/bagustris/sherox, expected at ../sherox) NeMo Parakeet CTC (sherpa-onnx is in requirements-ai.txt):
+.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine sherox
+.venv/bin/python -m tools.annotate recordings/<session> --pilot PILOT --pilot-id P1 --annotator r1
+.venv/bin/python -m tools.annotate recordings/<session> --pilot PILOT --pilot-id P2 --annotator r2 --second
+python -m corpus pilot-report PILOT --speakers 30             # (HAI001 repo)
+```
+
+`--corpus /path/to/HAI001-dataset` says where the `corpus` package is (default: `../HAI001-dataset`). The speaker ids
+in `vad.json` must match the iPads' device names or participant IDs. Run `python -m tools.align` in the recorder repo first (pilot mode
+refuses an unaligned session with several devices) and point `recordings.near` of the session JSON at the tool's
+`aligned/<device>.wav`, so the VAD flags and the page's timeline are the same. Both `vad.json` and `draft.json` must
+exist before the page starts. The page starts only if every speaker has a device and every device has its aligned
+audio (otherwise turns would be left out of the export). One server serves one recording: the others cannot be
+opened or saved while it runs.
+
+- **Segmentation review**: the page starts on the *flagged queue*: turns that contain a VAD segment flagged
+  `crosstalk_suspect`. Fix the edges, delete false speech, add missed speech, then **✓ Reviewed, next** (`R`).
+- **Transcription**: one text line per turn, starting from `draft.json`. **(F …)**, **(B …)** (Alt+F / Alt+B wrap the
+  selection), **(LAUGH)**, **(NOISE)** and **(?)** insert the tags `corpus.text` knows.
+- **QA**: saves what the page shows, then runs `corpus validate` on it and lists the problems; click one to jump to the turn.
+  If the save did not go through, nothing is checked.
+- **Timer**: pick a task, Start / Pause / **Stop & log**. A block is appended to `PILOT/timelog.csv` as
+  `annotator,session_id,task,minutes,note`. Changing task stops and logs the running block. **Training** blocks are not logged.
+  A block the server did not accept (offline, slow) is kept in the browser and sent again at the next stop or reload;
+  a resent block is never written twice.
+- Yomigana, pitch, romaji and emotions are hidden and not exported (HAI001's emotion is a self-report).
+
+Each annotator has their own working file (`PILOT/P1/work_r1.json`), so a second annotator never sees the first one's
+work. Every save rewrites `final.json` (or `final_b.json` with `--second`) as session JSON with `overlap` and
+`overlap_with` derived from the timestamps by `corpus.overlap`. Default mode (no `--pilot`) is unchanged.
+
+Known limits: turns are the draft's turns (VAD segments merged across gaps up to 1 s), so the gaps inside a turn count
+as speech in `final.json` and lower the VAD recall that `pilot-report` prints; `language` is always `ja` with no spans.
+
+## Project layout
+
+```
+tools/annotate.py     page backend and launcher (python -m tools.annotate)
+tools/reading.py      よみがな and romaji drafts
+tools/pilot.py        pilot mode (segmentation review, transcription, QA, timer)
+tools/asr_draft.py    ASR first draft for pilot mode
+tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
+tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
+tools/common.py       session.json loader
+static/               annotate.html / .js / .css; emotions.js and app.css are copies of the recorder's
+docs/                 screenshots used in this README
+```
+
+## Tips
+
+- Get consent from everyone you record. `recordings/` and `PILOT/` are git-ignored; never commit them.

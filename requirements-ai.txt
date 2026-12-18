@@ -1,0 +1,5 @@
+# Optional extras: the ASR first draft for pilot mode (tools/asr_draft.py). Not needed to transcribe.
+-r requirements.txt
+soxr>=0.3             # resamples the turns to the ASR engine's rate
+faster-whisper>=1.0   # tools/asr_draft.py --engine whisper
+sherpa-onnx>=1.12     # tools/asr_draft.py --engine sherox (the sherox toolkit's Parakeet Japanese; no GPU needed)

@@ -1,0 +1,6 @@
+.venv/
+recordings/
+PILOT/
+__pycache__/
+.DS_Store
+*.zip
