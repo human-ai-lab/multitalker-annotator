@@ -325,13 +325,13 @@ def load_transcript(base: Path) -> dict:
     path = base / "transcript.json"
     t = fsio.read_doc(path, RECOVER_HINT)
     if t is None:
-        return {"rev": 0, "digest": "", "segments": []}
+        return {"rev": 0, "digest": "", "writer": "", "segments": []}
     try:
         raw = t.get("segments", [])
         if not isinstance(raw, list) or not all(isinstance(g, dict) for g in raw):
             raise ValueError("'segments' is not a list of segments")
         segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) for g in raw]
-        return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "segments": segs}
+        return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
     except (TypeError, ValueError) as e:
         raise fsio.Unreadable(fsio.describe(path, e, RECOVER_HINT))
 
@@ -414,17 +414,20 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
         except fsio.Unreadable as e:
             raise HTTPException(409, str(e))
         sent_devs = {g["device"] for g in sent}
+        writer = str(body.get("writer") or "")[:32]
         carried = [norm(g, False) for g in stored["segments"] if g["device"] not in files and g["device"] not in sent_devs]
         segs = sorted(sent + carried, key=lambda g: (g["start"], g["device"]))
         digest = _digest(segs)
         rev = stored["rev"]
         if body.get("rev") != rev:
-            if stored["digest"] == digest and body.get("rev") == rev - 1:
+            if body.get("rev") == rev - 1 and stored["digest"] == digest:
                 _rewrite_table(base, segs)   # this very save, retried after its answer was lost: nothing to redo but the table
                 return rev
-            raise HTTPException(409, "transcript changed elsewhere")  # another window saved in between: don't overwrite it
+            if not (body.get("rev") == rev - 1 and writer and stored["writer"] == writer):
+                raise HTTPException(409, "transcript changed elsewhere")  # another window saved in between: don't overwrite it
+            # else: the previous revision is this window's own (its answer was lost, and the page has been edited since)
         rev += 1
-        doc = {"version": 1, "session_id": meta.get("session_id", sdir.name), "timeline": tl, "rev": rev, "digest": digest,
+        doc = {"version": 1, "session_id": meta.get("session_id", sdir.name), "timeline": tl, "rev": rev, "digest": digest, "writer": writer,
                "saved_at": datetime.now().isoformat(timespec="seconds"), "segments": segs}
         _rewrite_table(base, segs)
         fsio.write_atomic(base / "transcript.json", json.dumps(doc, indent=1, ensure_ascii=False), backup=True)

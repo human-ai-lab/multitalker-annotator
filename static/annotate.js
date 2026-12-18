@@ -75,6 +75,7 @@ const api = (p = "") => `/api/annotate/s/${encodeURIComponent(sid)}${p}`;
 const JSON_HEADERS = { "content-type": "application/json" };
 
 let info, tracks = [], segs = [], duration = 0.1, rev = 0;
+const WRITER = (globalThis.crypto?.randomUUID?.() ?? Math.random().toString(16).slice(2)).replaceAll("-", "").slice(0, 32);  // this page load: the server tells its own retry from another window
 let pps = 50, laneH = 96, t = 0;       // zoom (px per second), lane height (px), playhead (s)
 let sel = null, active = null, listen = "track", filter = null, showTapped = false;
 let drag = null, undo = [], textUndoFor = null;
@@ -1371,7 +1372,7 @@ async function save() {
   dirty = false;
   let failed = false;
   try {
-    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, segments: segs }) });
+    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs }) });
     if (r.status === 409) {
       conflict = dirty = true;
       banner("This transcript was changed in another window. Reload this page to continue; what you changed here " +
@@ -1461,13 +1462,27 @@ const TAGS = [
   { id: "?", label: "(?)", title: "Unintelligible" },
 ];
 let task = null, tmr = { acc: 0, since: null }, tmrKey = "", tmrTick = 0, qaRun = 0, queueBtn = null;
+// The workspace id used to be the folder alone; it now includes annotator and role. A timer or unsent blocks kept
+// under the old id belong to the primary annotation: move them over once.
+function migrateTimer(legacy) {
+  if (!legacy || PILOT.role !== "primary") return;
+  const old = `an.pilot.${legacy}.${PILOT.annotator}`;
+  try {
+    for (const suffix of ["", ".pending"]) {
+      const v = localStorage.getItem(old + suffix);
+      if (v != null && localStorage.getItem(tmrKey + suffix) == null) localStorage.setItem(tmrKey + suffix, v);
+      if (v != null) localStorage.removeItem(old + suffix);
+    }
+  } catch { /* ignore */ }
+}
 let blocks = [], sending = false;  // stopped blocks not yet in timelog.csv; they live in localStorage until the server has them
 
 function pilotInit() {
   document.body.classList.add("pilot");
   list.classList.add("one");           // text line only: no yomigana, pitch or romaji
   $("pilotBar").hidden = false;
-  tmrKey = `an.pilot.${PILOT.workspace}.${PILOT.annotator}`;  // per workspace: another pilot folder on this port is not this timer
+  tmrKey = `an.pilot.${PILOT.workspace}.${PILOT.annotator}`;
+  migrateTimer(PILOT.legacy_workspace);  // per workspace: another pilot folder on this port is not this timer
   $("title").textContent += ` · ${PILOT.id} · ${PILOT.annotator}${PILOT.second ? " (second annotator)" : ""}`;
   const msg = [...(PILOT.warnings || [])];
   msg.push(`vad.json: ${PILOT.vad_flagged} of ${PILOT.vad_segments} segments flagged crosstalk_suspect. Saved as ${PILOT.final}.`);

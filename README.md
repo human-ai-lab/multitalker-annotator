@@ -195,6 +195,14 @@ folder and is not moved onto the aligned timeline.
 - *Default emotion.* A new segment starts with the emotion tapped for the longest **total** time inside it (two
   2 s stretches of one emotion beat one 3 s stretch of another; a tie goes to the one tapped first).
 
+To see the drafted よみ and romaji for a sentence without opening the page:
+
+```bash
+.venv/bin/python -m tools.reading "今日は東京へ行きます。"
+# きょう は とうきょう へ いきます。
+# kyou wa toukyou e ikimasu.
+```
+
 ## Tests
 
 ```bash
@@ -207,14 +215,6 @@ HAI001's `corpus.overlap`; a few tests also run against the real `../HAI001-data
 (`../multitalker-recorder-annotator`, or `RECORDER_REPO=...`) when they are checked out, and are skipped otherwise.
 The recorder tests check that the files copied here (`emotions.js`, `draft_rttm.py`, `utterances.py`) are identical to
 the recorder's and that the recorder still writes what this tool reads.
-
-To see the drafted よみ and romaji for a sentence without opening the page:
-
-```bash
-.venv/bin/python -m tools.reading "今日は東京へ行きます。"
-# きょう は とうきょう へ いきます。
-# kyou wa toukyou e ikimasu.
-```
 
 ## Pilot mode (three tasks, for the HAI001 pilot)
 

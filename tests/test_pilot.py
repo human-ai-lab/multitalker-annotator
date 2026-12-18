@@ -419,3 +419,82 @@ def test_with_the_real_corpus_package(tmp_path, monkeypatch):
     P.save(pil, meta_of(sdir), {"rev": 0, "segments": opened(sdir, pil)["transcript"]["segments"]}, overlap, have_of(sdir))
     assert [g["overlap"] for g in exported(pil)["segments"]] == [False, False]
     assert not [i for i in P.qa(pil, validate, overlap) if i["code"].startswith("overlap")]
+
+
+# ---------------- work, exports and drafts made before these checks existed ----------------
+def legacy_workspace(tmp_path):
+    """The shapes a pilot already in progress has on disk: random ids, no second / speech / fingerprints / digest in
+    the work file, an export with no metadata.annotation, a draft with no `source`, a vad.json that declares a speaker
+    nobody recorded."""
+    sdir, pdir, pil, vad = build(tmp_path, draft=None, recorded_for=None)
+    vad["metadata"]["speakers"].append({"speaker_id": "spk3"})        # declared, no speech, no device
+    (pdir / "vad.json").write_text(json.dumps(vad))
+    (pdir / "draft.json").write_text(json.dumps(make_draft(vad, sdir, pdir, with_source=False)))
+    segs = [{"id": "a1b2c3", "device": "spk1", "start": 1, "end": 6, "text": "こんにちは", "flag": "", "reviewed": True},
+            {"id": "d4e5f6", "device": "spk2", "start": 3.1, "end": 3.4, "text": "はい", "flag": "", "reviewed": False}]
+    (pdir / "work_r1.json").write_text(json.dumps({"version": 1, "annotator": "r1", "rev": 4, "saved_at": "2026-12-10T10:00:00", "segments": segs}))
+    pil.final.write_text(json.dumps({"session_id": "P1", "metadata": {}, "segments": [], "legacy": True}))
+    return sdir, pdir, pil, segs
+
+
+def test_legacy_pilot_files_still_open_and_save(tmp_path):
+    sdir, pdir, pil, segs = legacy_workspace(tmp_path)
+    P.check_ready(pil, meta_of(sdir), have_of(sdir))                 # warnings only
+    st = opened(sdir, pil)
+    assert st["transcript"]["rev"] == 4 and [g["id"] for g in st["transcript"]["segments"]] == ["a1b2c3", "d4e5f6"]
+    warns = " ".join(st["pilot"]["warnings"])
+    assert "provenance cannot be verified" in warns and "spk3" in warns
+    segs[0]["text"] = "こんにちは。"
+    assert page_save(sdir, pil, segs, 4) == 5
+    ann = exported(pil)["metadata"]["annotation"]
+    assert (ann["annotator"], ann["role"]) == ("r1", "primary")        # stamped on the first save
+    doc = json.loads(pil.work.read_text())
+    assert doc["second"] is False and doc["fingerprints"]["vad"] and doc["speech"]["spk1"] == [[1, 6]]   # whole turns, as exported before
+    P.check_ready(pil, meta_of(sdir), have_of(sdir))                 # and it resumes as a new-format workspace
+    assert (pdir / "work_r1.json.bak1").exists()                       # the legacy file was kept as a backup
+
+
+def test_a_declared_speaker_who_speaks_without_a_device_is_still_an_error(tmp_path):
+    sdir, pdir, pil, segs = legacy_workspace(tmp_path)
+    vad = json.loads((pdir / "vad.json").read_text())
+    vad["segments"].append(seg("spk3", 8, 9))
+    (pdir / "vad.json").write_text(json.dumps(vad))
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "spk3" in str(e.value)
+
+
+# ---------------- merge must not turn a pause into speech ----------------
+def test_merging_two_turns_keeps_the_pause_between_them(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=[seg("spk1", 1, 3), seg("spk1", 5, 7), seg("spk2", 3.5, 4.5)])
+    segs = opened(sdir, pil)["transcript"]["segments"]                  # two spk1 turns: the 2 s pause is longer than 1 s
+    assert [(g["device"], g["start"], g["end"]) for g in segs if g["device"] == "spk1"] == [("spk1", 1, 3), ("spk1", 5, 7)]
+    rev = page_save(sdir, pil, segs, 0)
+    first, second = [g for g in segs if g["device"] == "spk1"]
+    first["end"] = second["end"]                                         # the page's merge: first takes second's end
+    segs = [g for g in segs if g is not second]
+    page_save(sdir, pil, segs, rev)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [5, 7]]
+    assert [g["overlap"] for g in exported(pil)["segments"]] == [False, False]   # spk2 in the pause: still no overlap
+
+
+# ---------------- a retry of a save with newer content ----------------
+def test_own_lost_save_then_edit_is_accepted_but_another_writer_conflicts(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    P.save(pil, meta_of(sdir), {"rev": 0, "writer": "win-A", "segments": segs}, FakeOverlap, have_of(sdir))   # answer lost
+    segs[0]["text"] = "typed while it was in flight"
+    assert P.save(pil, meta_of(sdir), {"rev": 0, "writer": "win-A", "segments": segs}, FakeOverlap, have_of(sdir)) == 2
+    segs[0]["text"] = "another window's edit"
+    with pytest.raises(HTTPException) as e:
+        P.save(pil, meta_of(sdir), {"rev": 1, "writer": "win-B", "segments": segs}, FakeOverlap, have_of(sdir))
+    assert e.value.status_code == 409
+    with pytest.raises(HTTPException):
+        P.save(pil, meta_of(sdir), {"rev": 1, "segments": segs}, FakeOverlap, have_of(sdir))          # no writer id: unknown
+
+
+def test_legacy_timer_workspace_id_is_offered(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    pilot_info = opened(sdir, pil)["pilot"]
+    assert pilot_info["legacy_workspace"] == P.hashlib.sha1(str(pil.sdir.resolve()).encode()).hexdigest()[:10]
+    assert pilot_info["legacy_workspace"] != pilot_info["workspace"]

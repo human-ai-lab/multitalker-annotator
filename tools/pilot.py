@@ -77,6 +77,11 @@ class Pilot:
         return self.dir / self.pid
 
     @property
+    def legacy_workspace(self) -> str:
+        """The workspace id before it included annotator and role: the browser may still hold a timer under it."""
+        return hashlib.sha1(str(self.sdir.resolve()).encode()).hexdigest()[:10]
+
+    @property
     def workspace(self) -> str:
         """Stable id of this workspace (the browser keeps timer state per workspace, not per port)."""
         key = f"{self.sdir.resolve()}|{self.annotator}|{self.role}"   # two annotators in one browser must not share a timer
@@ -201,7 +206,7 @@ def load_work(p: Pilot) -> dict | None:
         raw = t.get("segments", [])
         segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
                  "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} for g in raw]
-        return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""),
+        return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""),
                 "speech": t.get("speech") if isinstance(t.get("speech"), dict) else None,
                 "annotator": t.get("annotator"), "second": t.get("second"), "session": t.get("session"),
                 "fingerprints": t.get("fingerprints") if isinstance(t.get("fingerprints"), dict) else None}
@@ -261,7 +266,7 @@ def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[
     A turn that existed before (or is a split-off half of one: `parents[new id] = old id`) keeps the speech it had
     inside its new edges; what it gained at its edges, where no turn of that device was before, is speech (it was
     dragged out over it); pauses inside it stay pauses. A turn with no ancestor (added on the page) is speech
-    throughout. Merging two turns makes the stretch between them speech: the annotator joined them."""
+    throughout. Merging two turns keeps the stretch between them a pause."""
     old = {g["id"]: g for g in prev_turns}
     out: dict[str, list] = {}
     for d in {g["device"] for g in new_turns}:
@@ -271,7 +276,9 @@ def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[
         for g in (g for g in new_turns if g["device"] == d):
             anc = old.get(g["id"]) or old.get(parents.get(g["id"], ""))
             if anc is not None and anc["device"] == d:
-                parts += _clip(ps, g["start"], g["end"]) + _subtract(g["start"], g["end"], cover)
+                gained = [x for x in _subtract(g["start"], g["end"], cover)
+                          if x[0] <= g["start"] + 1e-9 or x[1] >= g["end"] - 1e-9]   # ground the edge was dragged over
+                parts += _clip(ps, g["start"], g["end"]) + gained
             else:
                 parts.append([g["start"], g["end"]])
         out[d] = [[round(a, 3), round(b, 3)] for a, b in _merge(parts)]
@@ -296,7 +303,7 @@ def state(p: Pilot, meta: dict, have=None) -> dict:
         raise HTTPException(409, " ".join(errs))
     warnings += warns
     n_flag = sum(1 for g in vad["segments"] if (g.get("vad") or {}).get("flag") == FLAG)
-    return {"pilot": {"id": p.pid, "workspace": p.workspace, "annotator": p.annotator, "second": p.second, "role": p.role,
+    return {"pilot": {"id": p.pid, "workspace": p.workspace, "legacy_workspace": p.legacy_workspace, "annotator": p.annotator, "second": p.second, "role": p.role,
                       "tasks": list(TASKS), "warnings": warnings,
                       "vad_segments": len(vad["segments"]), "vad_flagged": n_flag, "final": p.final.name},
             "transcript": {"rev": work["rev"], "segments": work["segments"]}}
@@ -330,23 +337,25 @@ def problems(p: Pilot, meta: dict, vad: dict, draft: dict | None, work: dict | N
         errs.append("The recording is not aligned (aligned/alignment.json is missing): run `python -m tools.align` in the "
                     "recorder repo first. Pilot timestamps only mean something on the aligned timeline, even with one device.")
     # -- speaker coverage
-    speakers = {g["speaker_id"] for g in vad["segments"]} | {x["speaker_id"] for x in (vad.get("metadata") or {}).get("speakers", [])}
-    unknown = sorted(speakers - set(dev))
+    spoken = {g["speaker_id"] for g in vad["segments"]}
+    declared = {x["speaker_id"] for x in (vad.get("metadata") or {}).get("speakers", [])} - spoken
+    unknown = sorted(spoken - set(dev))
     if unknown:
         errs.append(f"Speakers {unknown} in vad.json have no matching device in this recording "
                     "(name each iPad's device, or its participant ID, like the speaker id).")
+    if declared - set(dev):   # declared but silent: nothing of theirs is lost, so this is not a reason to stop
+        warns.append(f"vad.json declares speakers {sorted(declared - set(dev))} with no speech and no matching device here.")
     if have is not None:
-        silent = sorted({dev[s] for s in speakers if s in dev} - set(have))
+        silent = sorted({dev[s] for s in spoken if s in dev} - set(have))
         if silent:
             errs.append(f"No aligned audio for {silent} (aligned/<device>.wav is missing): run `python -m tools.align` again.")
     # -- draft provenance and coverage
     if draft is not None:
-        spoken = {g["speaker_id"] for g in vad["segments"]}
         in_draft = {g["speaker_id"] for g in draft.get("segments", [])}
         if draft.get("session_id") not in (None, vad.get("session_id")):
             errs.append(f"draft.json is for session {draft.get('session_id')!r} but vad.json is {vad.get('session_id')!r}.")
-        if in_draft - speakers:
-            errs.append(f"draft.json has speakers {sorted(in_draft - speakers)} that vad.json does not.")
+        if in_draft - spoken - declared:
+            errs.append(f"draft.json has speakers {sorted(in_draft - spoken - declared)} that vad.json does not.")
         if spoken - in_draft:
             errs.append(f"draft.json has no turns for {sorted(spoken - in_draft)}, who speak in vad.json: "
                         "their speech would be missing from the export.")
@@ -494,6 +503,7 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
         if errs:
             raise HTTPException(409, " ".join(errs))
         rev = work["rev"] if work else 0
+        writer = str(body.get("writer") or "")[:32]
         if work is not None and work["speech"] is not None:
             prev_turns, prev_speech = work["segments"], work["speech"]
         elif work is not None:   # a work file from before speech was kept: whole turns, as they were exported then
@@ -511,9 +521,11 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             if work is not None and work["digest"] == digest and body.get("rev") == rev - 1:
                 _export(p, meta, vad, segs, overlap, speech, rev)   # this very save, retried after its answer was lost
                 return rev
-            raise HTTPException(409, "transcript changed elsewhere")
+            if not (work is not None and body.get("rev") == rev - 1 and writer and work["writer"] == writer):
+                raise HTTPException(409, "transcript changed elsewhere")
+            # else: the previous revision is this window's own (its answer was lost, and the page was edited since)
         rev += 1
-        doc = {"version": 1, "annotator": p.annotator, "second": p.second, "session": p.session, "rev": rev, "digest": digest,
+        doc = {"version": 1, "annotator": p.annotator, "second": p.second, "session": p.session, "rev": rev, "digest": digest, "writer": writer,
                "fingerprints": fingerprints(p), "saved_at": datetime.now().isoformat(timespec="seconds"),
                "segments": segs, "speech": speech}
         # The export is written before the work file, whose rev is the commit: whatever fails, the page's retry (same

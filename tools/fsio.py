@@ -64,18 +64,20 @@ def _readable(path: Path) -> bool:
 def write_atomic(path: Path, text: str, backup: bool = False) -> None:
     """Write `text` to `path` through a fresh temp file in the same folder (mkstemp: exclusive, never follows a
     planted link), flushed to disk before the rename. With `backup`, a readable old `path` is kept as .bak1 first."""
-    if backup and path.is_file() and _readable(path):
-        for i in range(BACKUPS, 1, -1):
-            older = path.with_name(f"{path.name}.bak{i - 1}")
-            if older.is_file():
-                os.replace(older, path.with_name(f"{path.name}.bak{i}"))
-        shutil.copy2(path, path.with_name(f"{path.name}.bak1"))
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        newest = path.with_name(f"{path.name}.bak1")
+        same = newest.is_file() and path.is_file() and newest.read_bytes() == path.read_bytes()
+        if backup and path.is_file() and not same and _readable(path):   # not for a retry: it would push good backups out
+            for i in range(BACKUPS, 1, -1):
+                older = path.with_name(f"{path.name}.bak{i - 1}")
+                if older.is_file():
+                    os.replace(older, path.with_name(f"{path.name}.bak{i}"))
+            shutil.copy2(path, path.with_name(f"{path.name}.bak1"))
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

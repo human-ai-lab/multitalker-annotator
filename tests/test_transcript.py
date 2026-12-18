@@ -69,7 +69,7 @@ def test_a_device_that_is_not_in_the_session_is_rejected(session):
 
 # ---------------- 2. new vs unreadable, backups, recovery ----------------
 def test_no_file_is_a_new_transcript(session):
-    assert annotate.load_transcript(session / "aligned") == {"rev": 0, "digest": "", "segments": []}
+    assert annotate.load_transcript(session / "aligned") == {"rev": 0, "digest": "", "writer": "", "segments": []}
 
 
 @pytest.mark.parametrize("junk", ["{not json", "[]", '{"rev": "x", "segments": []}', '{"segments": 5}', '{"segments": [1]}', "\x00\x01"])
@@ -217,3 +217,37 @@ def test_new_segment_gets_the_total_duration_emotion(session):
     s = seg("spk1", 0, 7, "x"); s["emotion"] = ""
     save(session, [s], 0)
     assert stored(session)["segments"][0]["emotion"] == "happy"
+
+
+def test_own_lost_save_then_edit_is_accepted_but_another_window_conflicts(session):
+    meta = meta_of(session)
+    annotate.save_transcript(session, meta, {"rev": 0, "writer": "win-A", "segments": [seg("spk1", 1, 2, "typed")]})   # answer lost
+    again = {"rev": 0, "writer": "win-A", "segments": [seg("spk1", 1, 2, "typed, then more")]}
+    assert annotate.save_transcript(session, meta, again) == 2
+    with pytest.raises(HTTPException) as e:
+        annotate.save_transcript(session, meta, {"rev": 1, "writer": "win-B", "segments": [seg("spk1", 1, 2, "other window")]})
+    assert e.value.status_code == 409
+    assert stored(session)["segments"][0]["text"] == "typed, then more"
+
+
+def test_repeated_failed_writes_do_not_push_good_backups_out(session, monkeypatch):
+    rev = 0
+    for t in ("v1", "v2", "v3", "v4"):
+        rev = save(session, [seg("spk1", 1, 2, t)], rev)
+    import os
+    real = os.replace
+    def boom(src, dst, *a):
+        if str(dst).endswith("transcript.json"):
+            raise OSError("disk full")
+        return real(src, dst, *a)
+    monkeypatch.setattr(os, "replace", boom)
+    snap = lambda: {p.name: p.read_text() for p in (session / "aligned").glob("transcript.json.bak*")}
+    with pytest.raises(OSError):
+        save(session, [seg("spk1", 1, 2, "never")], rev)
+    after_first = snap()                       # the current version is now also .bak1: one step, never more
+    for _ in range(6):
+        with pytest.raises(OSError):
+            save(session, [seg("spk1", 1, 2, "never")], rev)
+    assert snap() == after_first
+    monkeypatch.setattr(os, "replace", real)
+    assert stored(session)["segments"][0]["text"] == "v4"          # and the real file was never touched
