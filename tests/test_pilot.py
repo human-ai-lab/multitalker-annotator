@@ -369,7 +369,7 @@ def test_unreadable_work_file_is_not_a_fresh_start(tmp_path):
     with pytest.raises(HTTPException):
         page_save(sdir, pil, [], 0)
     assert pil.work.read_text() == "{cut off"
-    assert "Restored work_r1.json" in fsio.recover(pil.work)
+    assert "Restored work_r1.json" in fsio.recover(pil.work, P.parse_work)
     assert opened(sdir, pil)["transcript"]["rev"] == 1
 
 
@@ -498,3 +498,39 @@ def test_legacy_timer_workspace_id_is_offered(tmp_path):
     pilot_info = opened(sdir, pil)["pilot"]
     assert pilot_info["legacy_workspace"] == P.hashlib.sha1(str(pil.sdir.resolve()).encode()).hexdigest()[:10]
     assert pilot_info["legacy_workspace"] != pilot_info["workspace"]
+
+
+@pytest.mark.parametrize("bad", ['{"segments": 5}', '{"rev": "x", "segments": []}', '{"segments": [{"id": "a"}]}'])
+def test_work_file_of_the_wrong_shape_is_recoverable(tmp_path, bad):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rev = page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], rev)
+    pil.work.write_text(bad)
+    with pytest.raises(HTTPException) as e:
+        opened(sdir, pil)
+    assert e.value.status_code == 409
+    assert "Restored work_r1.json" in fsio.recover(pil.work, P.parse_work)
+    assert opened(sdir, pil)["transcript"]["rev"] == 1
+
+
+def test_work_file_recovery_skips_a_backup_of_the_wrong_shape(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rev = 0
+    for t in ("a", "b", "c"):
+        segs = opened(sdir, pil)["transcript"]["segments"]
+        segs[0]["text"] = t
+        rev = page_save(sdir, pil, segs, rev)
+    pil.work.write_text("{cut")
+    (pil.work.with_name(pil.work.name + ".bak1")).write_text('{"segments": 5}')
+    fsio.recover(pil.work, P.parse_work)
+    assert opened(sdir, pil)["transcript"]["segments"][0]["text"] == "a"       # bak2
+
+
+def test_recover_cli_in_pilot_mode_uses_the_work_file_rules(tmp_path, monkeypatch, capsys):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rev = page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], rev)
+    pil.work.write_text('{"segments": 5}')
+    monkeypatch.setattr("sys.argv", ["annotate", str(sdir), "--recover", "--pilot", str(tmp_path / "PILOT"), "--pilot-id", "P1", "--annotator", "r1"])
+    annotate.main()
+    assert "Restored work_r1.json" in capsys.readouterr().out

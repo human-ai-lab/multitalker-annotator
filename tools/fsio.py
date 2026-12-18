@@ -54,16 +54,25 @@ def backup_files(path: Path) -> list[Path]:
     return [b for b in (path.with_name(f"{path.name}.bak{i}") for i in range(1, BACKUPS + 1)) if b.is_file()]
 
 
-def _readable(path: Path) -> bool:
+def _readable(path: Path, valid=None) -> bool:
+    """Can `path` be used as a document? `valid(doc)` is the caller's own shape check (raises ValueError/TypeError/
+    KeyError/AttributeError for a document of the wrong shape): the same one the loader applies, so a backup is only
+    ever chosen, kept or declared unnecessary by the rule that decides whether the file opens."""
     try:
-        return read_doc(path) is not None
-    except Unreadable:
+        doc = read_doc(path)
+        if doc is None:
+            return False
+        if valid is not None:
+            valid(doc)
+        return True
+    except (Unreadable, ValueError, TypeError, KeyError, AttributeError):
         return False
 
 
-def write_atomic(path: Path, text: str, backup: bool = False) -> None:
+def write_atomic(path: Path, text: str, backup: bool = False, valid=None) -> None:
     """Write `text` to `path` through a fresh temp file in the same folder (mkstemp: exclusive, never follows a
-    planted link), flushed to disk before the rename. With `backup`, a readable old `path` is kept as .bak1 first."""
+    planted link), flushed to disk before the rename. With `backup`, a readable old `path` (one that passes `valid`)
+    is kept as .bak1 first."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -72,7 +81,7 @@ def write_atomic(path: Path, text: str, backup: bool = False) -> None:
             os.fsync(f.fileno())
         newest = path.with_name(f"{path.name}.bak1")
         same = newest.is_file() and path.is_file() and newest.read_bytes() == path.read_bytes()
-        if backup and path.is_file() and not same and _readable(path):   # not for a retry: it would push good backups out
+        if backup and path.is_file() and not same and _readable(path, valid):   # not for a retry: it would push good backups out
             for i in range(BACKUPS, 1, -1):
                 older = path.with_name(f"{path.name}.bak{i - 1}")
                 if older.is_file():
@@ -84,11 +93,11 @@ def write_atomic(path: Path, text: str, backup: bool = False) -> None:
         raise
 
 
-def recover(path: Path) -> str:
+def recover(path: Path, valid=None) -> str:
     """Put the newest readable backup in place of an unreadable `path`. Returns what was done (for the user)."""
-    if _readable(path):
+    if _readable(path, valid):
         return f"{path} is readable: nothing to recover."
-    good = next((b for b in backup_files(path) if _readable(b)), None)
+    good = next((b for b in backup_files(path) if _readable(b, valid)), None)
     if good is None:
         raise SystemExit(f"{path}: no readable backup to restore"
                          + (f" (looked at {', '.join(b.name for b in backup_files(path))})." if backup_files(path) else "."))

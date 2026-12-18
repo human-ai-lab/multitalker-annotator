@@ -319,6 +319,16 @@ def playable(path: Path, base: Path) -> Path:
 RECOVER_HINT = "To restore the newest backup, run: python -m tools.annotate --recover <session folder>"
 
 
+def parse_transcript(t: dict) -> dict:
+    """The {rev, digest, writer, segments} in a transcript.json document; ValueError/TypeError if its shape is wrong.
+    The one rule for 'can this file be opened', shared by the loader, the backups and --recover."""
+    raw = t.get("segments", [])
+    if not isinstance(raw, list) or not all(isinstance(g, dict) for g in raw):
+        raise ValueError("'segments' is not a list of segments")
+    segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) for g in raw]
+    return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
+
+
 def load_transcript(base: Path) -> dict:
     """transcript.json as {rev, digest, segments}. No file: a new transcript (rev 0). A file that exists but cannot
     be read raises fsio.Unreadable: it must never be taken for a new transcript and saved over."""
@@ -327,11 +337,7 @@ def load_transcript(base: Path) -> dict:
     if t is None:
         return {"rev": 0, "digest": "", "writer": "", "segments": []}
     try:
-        raw = t.get("segments", [])
-        if not isinstance(raw, list) or not all(isinstance(g, dict) for g in raw):
-            raise ValueError("'segments' is not a list of segments")
-        segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) for g in raw]
-        return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
+        return parse_transcript(t)
     except (TypeError, ValueError) as e:
         raise fsio.Unreadable(fsio.describe(path, e, RECOVER_HINT))
 
@@ -430,7 +436,7 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
         doc = {"version": 1, "session_id": meta.get("session_id", sdir.name), "timeline": tl, "rev": rev, "digest": digest, "writer": writer,
                "saved_at": datetime.now().isoformat(timespec="seconds"), "segments": segs}
         _rewrite_table(base, segs)
-        fsio.write_atomic(base / "transcript.json", json.dumps(doc, indent=1, ensure_ascii=False), backup=True)
+        fsio.write_atomic(base / "transcript.json", json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_transcript)
     return rev
 
 
@@ -605,7 +611,7 @@ def main() -> None:
             target = pilot_mod.Pilot(args.pilot.resolve(), args.pilot_id, args.annotator, args.second, path.name, path).work
         else:
             target = timeline(path, load_session(path))[1] / "transcript.json"
-        print(fsio.recover(target))
+        print(fsio.recover(target, pilot_mod.parse_work if (args.pilot or args.pilot_id or args.annotator) else parse_transcript))
         return
 
     pilot = overlap = None

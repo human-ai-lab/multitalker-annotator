@@ -197,19 +197,28 @@ def initial_segments(p: Pilot, meta: dict, vad: dict, draft: dict | None) -> tup
     return out, warn
 
 
+def parse_work(t: dict) -> dict:
+    """The working state in a work_<annotator>.json document; a ValueError (or KeyError/TypeError/AttributeError) if its
+    shape is wrong. The one rule for 'can this file be opened', shared by the loader, the backups and --recover."""
+    raw = t.get("segments", [])
+    if not isinstance(raw, list):
+        raise ValueError("'segments' is not a list")
+    segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
+             "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} for g in raw]
+    return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""),
+            "speech": t.get("speech") if isinstance(t.get("speech"), dict) else None,
+            "removed": t.get("removed") if isinstance(t.get("removed"), dict) else {},
+            "annotator": t.get("annotator"), "second": t.get("second"), "session": t.get("session"),
+            "fingerprints": t.get("fingerprints") if isinstance(t.get("fingerprints"), dict) else None}
+
+
 def load_work(p: Pilot) -> dict | None:
     """The annotator's working file; None if there is none yet; an unreadable one is an error (409)."""
     t = read_json(p.work)
     if t is None:
         return None
     try:
-        raw = t.get("segments", [])
-        segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
-                 "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} for g in raw]
-        return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""),
-                "speech": t.get("speech") if isinstance(t.get("speech"), dict) else None,
-                "annotator": t.get("annotator"), "second": t.get("second"), "session": t.get("session"),
-                "fingerprints": t.get("fingerprints") if isinstance(t.get("fingerprints"), dict) else None}
+        return parse_work(t)
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise HTTPException(409, fsio.describe(p.work, f"bad segment data: {e}", "Restore the newest backup with --recover."))
 
@@ -531,7 +540,7 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
         # The export is written before the work file, whose rev is the commit: whatever fails, the page's retry (same
         # rev) is accepted and the export is never behind the work file.
         _export(p, meta, vad, segs, overlap, speech, rev)
-        write_atomic(p.work, json.dumps(doc, indent=1, ensure_ascii=False), backup=True)
+        write_atomic(p.work, json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_work)
     return rev
 
 

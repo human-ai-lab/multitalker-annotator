@@ -164,10 +164,10 @@ def test_retry_after_the_table_failed_is_accepted(session, monkeypatch):
 
 def test_retry_after_the_json_failed_is_accepted(session, monkeypatch):
     real = fsio.write_atomic
-    def flaky(path, text, backup=False):
+    def flaky(path, text, *a, **k):
         if path.name == "transcript.json":
             raise OSError("disk full")
-        return real(path, text, backup)
+        return real(path, text, *a, **k)
     monkeypatch.setattr(fsio, "write_atomic", flaky)
     with pytest.raises(OSError):
         save(session, [seg("spk1", 1, 2, "x")], 0)
@@ -251,3 +251,47 @@ def test_repeated_failed_writes_do_not_push_good_backups_out(session, monkeypatc
     assert snap() == after_first
     monkeypatch.setattr(os, "replace", real)
     assert stored(session)["segments"][0]["text"] == "v4"          # and the real file was never touched
+
+
+# ---------------- recovery judges a file by the rule that opens it ----------------
+@pytest.mark.parametrize("bad", ['{"segments": 5}', '{"rev": "x", "segments": []}', '{"segments": [1, 2]}', "[]"])
+def test_recover_restores_a_file_of_the_wrong_shape(session, bad):
+    """Valid JSON that load_transcript refuses must be recoverable, not reported as 'nothing to recover'."""
+    base = session / "aligned"
+    rev = save(session, [seg("spk1", 1, 2, "v1")], 0)
+    save(session, [seg("spk1", 1, 2, "v2")], rev)
+    (base / "transcript.json").write_text(bad)
+    with pytest.raises(fsio.Unreadable):
+        annotate.load_transcript(base)
+    msg = fsio.recover(base / "transcript.json", annotate.parse_transcript)
+    assert "Restored" in msg and "nothing to recover" not in msg
+    assert annotate.load_transcript(base)["segments"][0]["text"] == "v1"
+
+
+def test_recover_skips_a_backup_of_the_wrong_shape(session):
+    base = session / "aligned"
+    rev = save(session, [seg("spk1", 1, 2, "v1")], 0)
+    rev = save(session, [seg("spk1", 1, 2, "v2")], rev)
+    rev = save(session, [seg("spk1", 1, 2, "v3")], rev)
+    (base / "transcript.json").write_text("{cut")
+    (base / "transcript.json.bak1").write_text('{"segments": 5}')              # JSON, but not a transcript
+    fsio.recover(base / "transcript.json", annotate.parse_transcript)
+    assert annotate.load_transcript(base)["segments"][0]["text"] == "v1"       # bak2
+
+
+def test_a_file_of_the_wrong_shape_is_not_made_a_backup(session):
+    base = session / "aligned"
+    save(session, [seg("spk1", 1, 2, "good")], 0)
+    (base / "transcript.json.bak1").unlink(missing_ok=True)
+    fsio.write_atomic(base / "transcript.json", '{"segments": 5}')              # something wrote a wrong-shaped file
+    fsio.write_atomic(base / "transcript.json", "{}", backup=True, valid=annotate.parse_transcript)
+    assert not list(base.glob("transcript.json.bak*"))                           # ... and it was not kept as a backup
+
+
+def test_recover_cli_handles_a_wrong_shaped_transcript(session, monkeypatch, capsys):
+    rev = save(session, [seg("spk1", 1, 2, "v1")], 0)
+    save(session, [seg("spk1", 1, 2, "v2")], rev)
+    (session / "aligned" / "transcript.json").write_text('{"segments": 5}')
+    monkeypatch.setattr("sys.argv", ["annotate", str(session), "--recover"])
+    annotate.main()
+    assert "Restored transcript.json from transcript.json.bak1" in capsys.readouterr().out
