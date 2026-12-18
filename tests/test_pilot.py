@@ -691,3 +691,63 @@ def test_removed_entries_add_up_and_leave_when_the_turn_is_back():
     twice = P.update_removed([{"id": "a", "device": "d", "start": 0, "end": 6}], ps2, [{"id": "a", "device": "d", "start": 0, "end": 3}], once, keep=True)
     assert twice["a"] == {"device": "d", "start": 0, "end": 10, "speech": [[0, 2], [4, 10]]}       # the first memory is not lost
     assert P.update_removed([{"id": "a", "device": "d", "start": 0, "end": 3}], ps2, [{"id": "a", "device": "d", "start": 0, "end": 10}], twice, keep=True) == {}
+
+
+# ---------------- the whole class: any saved edit, Undo, saved again, gives the speech it had ----------------
+THREE = [seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk1", 7.5, 9), seg("spk2", 3.1, 3.4)]   # spk1: turns 1-6 (pause 3-3.5) and 7.5-9
+
+
+def e_end_in(segs, t1, t2):       t1["end"] = 2.0
+def e_start_in(segs, t1, t2):     t1["start"] = 3.6
+def e_start_later(segs, t1, t2):  t1["start"] = 1.5
+def e_both_in(segs, t1, t2):      t1["start"], t1["end"] = 2.0, 5.0
+def e_end_out(segs, t1, t2):      t1["end"] = 7.0
+def e_start_out(segs, t1, t2):    t1["start"] = 0.2
+def e_t2_start_over_t1(segs, t1, t2):  t2["start"] = 4.0
+def e_delete_t1(segs, t1, t2):    segs.remove(t1)
+def e_delete_t2(segs, t1, t2):    segs.remove(t2)
+def e_add(segs, t1, t2):          segs.append({"id": "added", "device": "spk1", "start": 20, "end": 21, "text": "", "flag": "", "reviewed": False})
+
+
+def e_split_in_pause(segs, t1, t2):
+    segs.append(dict(t1, id="r1", start=3.2, end=6.0, **{"from": [t1["id"]]}))
+    t1["end"] = 3.2
+
+
+def e_split_in_speech(segs, t1, t2):
+    segs.append(dict(t1, id="r2", start=2.0, end=6.0, **{"from": [t1["id"]]}))
+    t1["end"] = 2.0
+
+
+def e_merge(segs, t1, t2):
+    t1["end"] = t2["end"]
+    segs.remove(t2)
+
+
+SEQUENCES = [[e_end_in], [e_start_in], [e_both_in], [e_end_out], [e_start_out], [e_t2_start_over_t1], [e_delete_t1], [e_delete_t2],
+             [e_add], [e_split_in_pause], [e_split_in_speech], [e_merge],
+             [e_end_in, e_start_later], [e_start_in, e_end_out], [e_split_in_pause, e_end_in], [e_end_in, e_end_out], [e_merge, e_delete_t1],
+             [e_delete_t1, e_add], [e_split_in_speech, e_split_in_pause]]
+
+
+@pytest.mark.parametrize("edits", SEQUENCES, ids=lambda es: "+".join(e.__name__[2:] for e in es))
+def test_undoing_saved_edits_one_by_one_restores_the_speech_each_time(tmp_path, edits):
+    """The page's Undo puts back the segments as they were before the edit, whatever the autosave wrote in between: the
+    speech must be what it was before that edit, step by step (the page's undo stack is a stack of such snapshots)."""
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=THREE)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    rev = page_save(sdir, pil, segs, 0, W)
+    history = [(copy.deepcopy(segs), copy.deepcopy(P.load_work(pil)["speech"]))]          # before the first edit
+    ids = [g["id"] for g in sorted(segs, key=lambda g: g["start"]) if g["device"] == "spk1"]   # the two turns, by id
+    for edit in edits:
+        t1, t2 = (next((g for g in segs if g["id"] == i), None) for i in ids)
+        if (t1 is None and edit is not e_add) or (t2 is None and edit in (e_delete_t2, e_merge, e_t2_start_over_t1)):
+            raise AssertionError(f"the sequence is wrong: {edit.__name__} has no turn to work on")
+        edit(segs, t1, t2)
+        rev = page_save(sdir, pil, segs, rev, W)
+        history.append((copy.deepcopy(segs), copy.deepcopy(P.load_work(pil)["speech"])))
+    for k in range(len(edits), 0, -1):                                                     # Undo, newest first, saving after each
+        segs = copy.deepcopy(history[k - 1][0])
+        rev = page_save(sdir, pil, segs, rev, W)
+        assert P.load_work(pil)["speech"] == history[k - 1][1], f"after undoing edit {k}"
+    assert exported(pil)["speech"] and all(g["overlap"] is False for g in exported(pil)["segments"] if g["speaker_id"] == "spk2")

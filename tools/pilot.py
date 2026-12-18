@@ -592,9 +592,10 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             except ValueError as e:
                 raise HTTPException(409, str(e))
             prev_speech = initial_speech(meta, vad)
-        prev_removed = work["removed"] if work is not None else {}
+        # what an Undo could bring back is only meaningful within one page load: the first save of a new load starts empty
+        prev_removed = work["removed"] if work is not None and writer and work["writer"] == writer else {}
         speech = reconcile_speech(prev_turns, prev_speech, segs, parents, prev_removed)
-        removed = update_removed(prev_turns, prev_speech, segs, prev_removed, keep=work is not None and bool(writer) and work["writer"] == writer)
+        removed = update_removed(prev_turns, prev_speech, segs, prev_removed, keep=True)
         digest = _digest(segs, speech)
         if body.get("rev") != rev:  # another window of the same annotator saved in between
             if work is not None and work["digest"] == digest and body.get("rev") == rev - 1:
