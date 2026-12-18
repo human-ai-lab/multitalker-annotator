@@ -19,6 +19,12 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 Python 3 (developed with 3.14). No certificate, no iPads and no recording server are needed.
 
+Optional: `ffmpeg` (`brew install ffmpeg`) lets the page make a quickly seekable copy of a session's face video.
+
+In the commands below, `recordings/<session>` is a session folder made by the recorder. From this repo that is
+`../multitalker-recorder-annotator/recordings/<session>` (or any other path you give); `recordings/` here is only
+used when you pass no path at all and this repo has such a folder.
+
 > **Moved:** the recorder's server used to serve this page at `https://<laptop-ip>:8443/annotate`. That route is
 > gone; this launcher (`http://127.0.0.1:8765/annotate`) is now the only way in.
 
