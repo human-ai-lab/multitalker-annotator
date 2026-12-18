@@ -1,0 +1,421 @@
+"""Pilot mode: exports, authorship, startup and resume checks, speech intervals vs turns, retries."""
+from __future__ import annotations
+
+import copy
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+from tests.conftest import FakeOverlap, make_session
+from tools import annotate, fsio, pilot as P
+
+
+def seg(spk, a, b, i=None):
+    return {"id": i or f"{spk}-{a}", "speaker_id": spk, "start": a, "end": b, "vad": {"flag": "clean"}}
+
+
+# spk1 talks 1-3 and 3.5-6 (a 0.5 s pause: one turn 1-6); spk2 says something short INSIDE that pause (3.1-3.4),
+# and later really overlaps spk1's second stretch (5-7).
+VAD_SEGS = [seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4), seg("spk2", 5, 7)]
+
+
+def build(tmp: Path, annotator="r1", second=False, vad_segs=None, draft="auto", session_id="rec-001", recorded_for="rec-001",
+          aligned=True, devices=("spk1", "spk2")):
+    sdir = make_session(tmp / "rec", devices=devices, aligned=aligned, session_id=session_id)
+    pdir = tmp / "PILOT" / "P1"
+    pdir.mkdir(parents=True)
+    vad = {"session_id": "P1", "metadata": {"speakers": [{"speaker_id": s} for s in ("spk1", "spk2")]},
+           "segments": copy.deepcopy(vad_segs or VAD_SEGS)}
+    if recorded_for:
+        vad["metadata"]["recorder_session"] = recorded_for
+    (pdir / "vad.json").write_text(json.dumps(vad))
+    if draft == "auto":
+        draft = make_draft(vad, sdir, pdir)
+    if draft:
+        (pdir / "draft.json").write_text(json.dumps(draft))
+    pil = P.Pilot((tmp / "PILOT").resolve(), "P1", annotator, second, "S1", sdir)
+    return sdir, pdir, pil, vad
+
+
+def make_draft(vad, sdir, pdir, with_source=True):
+    turns = P.merge_turns(vad["segments"])
+    doc = {"session_id": "P1", "asr": {"engine": "fake"}, "segments": [dict(speaker_id=t["speaker_id"], start=t["start"], end=t["end"], text="こんにちは") for t in turns]}
+    if with_source:
+        doc["source"] = {"vad_sha1": P.sha1_file(pdir / "vad.json"), "alignment_sha1": P.sha1_file(sdir / "aligned" / "alignment.json")}
+    return doc
+
+
+def meta_of(sdir):
+    return json.loads((sdir / "session.json").read_text())
+
+
+def have_of(sdir):
+    return annotate.track_files(meta_of(sdir), sdir / "aligned")
+
+
+def opened(sdir, pil):
+    return P.state(pil, meta_of(sdir), have_of(sdir))
+
+
+def page_save(sdir, pil, segs, rev, extra=None):
+    body = {"rev": rev, "segments": segs}
+    return P.save(pil, meta_of(sdir), body, FakeOverlap, have_of(sdir))
+
+
+def exported(pil):
+    return json.loads(pil.final.read_text())
+
+
+def test_fixture_is_a_ready_workspace(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    turns = opened(sdir, pil)["transcript"]["segments"]
+    assert [(t["device"], t["start"], t["end"]) for t in turns] == [("spk1", 1, 6), ("spk2", 3.1, 3.4), ("spk2", 5, 7)]
+
+
+# ---------------- 5. speech intervals vs turns ----------------
+def test_speaker_inside_another_speakers_pause_gives_zero_overlap(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=[seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4)])
+    turns = opened(sdir, pil)["transcript"]["segments"]
+    page_save(sdir, pil, turns, 0)
+    out = exported(pil)
+    assert [g["overlap"] for g in out["segments"]] == [False, False]
+    assert [g["overlap_with"] for g in out["segments"]] == [[], []]
+    # the turn still spans the pause (that is what gets the text), and the speech intervals have the gap in them
+    assert [(g["speaker_id"], g["start"], g["end"]) for g in out["segments"]] == [("spk1", 1, 6), ("spk2", 3.1, 3.4)]
+    assert [(g["speaker_id"], g["start"], g["end"]) for g in out["speech"] if g["speaker_id"] == "spk1"] == [("spk1", 1, 3), ("spk1", 3.5, 6)]
+    # what a turn-edge computation would say, to show the case is the one that used to go wrong
+    edge = FakeOverlap.segment_overlaps(out["segments"])
+    assert edge[0] == {"spk2"}
+
+
+def test_a_real_overlap_is_still_overlap(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    by = {(g["speaker_id"], g["start"]): g for g in exported(pil)["segments"]}
+    assert by[("spk1", 1)]["overlap_with"] == ["spk2"] and by[("spk2", 5)]["overlap_with"] == ["spk1"]
+    assert by[("spk2", 3.1)]["overlap"] is False
+
+
+def test_speech_survives_the_next_save_and_edge_edits(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=[seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4)])
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    rev = page_save(sdir, pil, segs, 0)
+    work = P.load_work(pil)
+    assert work["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+    t1 = next(g for g in segs if g["device"] == "spk1")
+    t1["end"] = 5.0                                   # drag the end in
+    rev = page_save(sdir, pil, segs, rev)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 5]]
+    t1["end"] = 8.0                                   # and out past where there was speech: the new stretch is speech
+    rev = page_save(sdir, pil, segs, rev)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 8]]
+    assert all(g["overlap"] is False for g in exported(pil)["segments"])
+
+
+def test_split_halves_inherit_the_speech_of_their_parent(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=[seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4)])
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    rev = page_save(sdir, pil, segs, 0)
+    t1 = next(g for g in segs if g["device"] == "spk1")
+    right = dict(t1, id="new-right", start=3.2, end=6, **{"from": t1["id"]})    # split at 3.2, inside the pause
+    t1["end"] = 3.2
+    rev = page_save(sdir, pil, segs + [right], rev)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+
+
+def test_a_turn_added_on_the_page_is_speech_throughout(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    segs.append({"id": "added", "device": "spk2", "start": 9, "end": 10, "text": "x", "flag": "", "reviewed": False})
+    page_save(sdir, pil, segs, 0)
+    assert [9, 10] in P.load_work(pil)["speech"]["spk2"]
+
+
+def test_reconcile_speech_unit():
+    prev = [{"id": "a", "device": "d", "start": 0, "end": 10}]
+    ps = {"d": [[0, 2], [4, 10]]}
+    r = lambda new, parents={}: P.reconcile_speech(prev, ps, new, parents)["d"]
+    assert r([{"id": "a", "device": "d", "start": 0, "end": 10}]) == [[0, 2], [4, 10]]
+    assert r([{"id": "a", "device": "d", "start": 3, "end": 10}]) == [[4, 10]]
+    assert r([{"id": "a", "device": "d", "start": 3, "end": 3.5}]) == []          # all pause: caller falls back to the whole turn
+    assert r([{"id": "a", "device": "d", "start": 0, "end": 12}]) == [[0, 2], [4, 12]]
+    assert r([{"id": "z", "device": "d", "start": 2.5, "end": 3.5}]) == [[2.5, 3.5]]            # no ancestor
+    assert r([{"id": "z", "device": "d", "start": 2.5, "end": 3.5}], {"z": "a"}) == []           # a half of "a"
+
+
+def test_qa_checks_flags_against_speech_and_hides_turn_edge_noise(tmp_path):
+    from types import SimpleNamespace
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=[seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4)])
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+
+    class V:   # corpus.validate's overlap check, as read from that package
+        @staticmethod
+        def validate_session(session, tol=0.05):
+            real = FakeOverlap.segment_overlaps(session["segments"], tol)
+            return [SimpleNamespace(level="warn", code="overlap_flag_mismatch", message="m", segment=s["id"])
+                    for i, s in enumerate(session["segments"]) if "overlap" in s and bool(s["overlap"]) != bool(real[i])]
+    assert P.qa(pil, V, FakeOverlap) == []
+    doc = exported(pil)                                # tamper: claim an overlap the speech does not have
+    doc["segments"][0]["overlap"] = True
+    pil.final.write_text(json.dumps(doc))
+    assert [i["code"] for i in P.qa(pil, V, FakeOverlap)] == ["overlap_flag_mismatch"]
+
+
+# ---------------- 3. primary and second annotation, and who wrote them ----------------
+def test_export_is_stamped_with_its_author(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rev = page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    ann = exported(pil)["metadata"]["annotation"]
+    assert (ann["annotator"], ann["role"], ann["work_rev"]) == ("r1", "primary", rev)
+    assert json.loads(pil.work.read_text())["second"] is False
+
+
+def test_second_annotator_never_touches_final_json(tmp_path):
+    sdir, pdir, pil1, vad = build(tmp_path)
+    page_save(sdir, pil1, opened(sdir, pil1)["transcript"]["segments"], 0)
+    before = pil1.final.read_bytes()
+    pil2 = P.Pilot(pil1.dir, "P1", "r2", True, "S1", sdir)
+    rev = page_save(sdir, pil2, opened(sdir, pil2)["transcript"]["segments"], 0)
+    page_save(sdir, pil2, opened(sdir, pil2)["transcript"]["segments"], rev)
+    assert pil1.final.read_bytes() == before and pil2.final.name == "final_b.json"
+    assert exported(pil2)["metadata"]["annotation"]["role"] == "second"
+
+
+def test_run_without_second_cannot_overwrite_the_primary_export(tmp_path):
+    sdir, pdir, pil1, vad = build(tmp_path)
+    page_save(sdir, pil1, opened(sdir, pil1)["transcript"]["segments"], 0)
+    before = pil1.final.read_bytes()
+    pil2 = P.Pilot(pil1.dir, "P1", "r2", False, "S1", sdir)      # r2 forgot --second
+    with pytest.raises(HTTPException) as e:
+        opened(sdir, pil2)
+    assert "r1" in e.value.detail and "will not overwrite" in e.value.detail
+    with pytest.raises(SystemExit):
+        P.check_ready(pil2, meta_of(sdir), have_of(sdir))
+    with pytest.raises(HTTPException):
+        page_save(sdir, pil2, [], 0)
+    assert pil1.final.read_bytes() == before
+
+
+def test_same_annotator_cannot_be_both_roles(tmp_path):
+    sdir, pdir, pil1, vad = build(tmp_path)
+    page_save(sdir, pil1, opened(sdir, pil1)["transcript"]["segments"], 0)
+    pil1b = P.Pilot(pil1.dir, "P1", "r1", True, "S1", sdir)          # r1 again, as the "independent" second
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil1b, meta_of(sdir), have_of(sdir))
+    assert "one annotator cannot do both" in str(e.value)
+
+
+def test_second_by_a_different_name_but_same_person_as_final_is_refused(tmp_path):
+    sdir, pdir, pil1, vad = build(tmp_path)
+    page_save(sdir, pil1, opened(sdir, pil1)["transcript"]["segments"], 0)
+    (pdir / "work_r1.json").unlink()                                   # r1's work file is gone, the export remains
+    pil1b = P.Pilot(pil1.dir, "P1", "r1", True, "S1", sdir)
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil1b, meta_of(sdir), have_of(sdir))
+    assert "different annotator" in str(e.value)
+
+
+def test_unmarked_export_with_no_work_file_is_not_overwritten(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    pil.final.write_text(json.dumps({"segments": [], "legacy": True}))
+    with pytest.raises(SystemExit):
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+
+
+def test_workspace_id_differs_per_annotator_and_role(tmp_path):
+    sdir, pdir, pil, _ = build(tmp_path)
+    ids = {P.Pilot(pil.dir, "P1", a, s, "S1", sdir).workspace for a in ("r1", "r2") for s in (False, True)}
+    assert len(ids) == 4
+
+
+# ---------------- 4. startup and resume ----------------
+def test_wrong_recording_is_refused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, session_id="rec-OTHER")
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "was made for recording 'rec-001'" in str(e.value)
+
+
+def test_vad_that_names_no_recording_is_a_warning(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, recorded_for=None)
+    st = opened(sdir, pil)
+    assert any("does not say which recording" in w for w in st["pilot"]["warnings"])
+
+
+def test_unaligned_recording_is_refused_even_with_one_device(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, aligned=False, devices=("spk1",), vad_segs=[seg("spk1", 1, 3)])
+    (pdir / "vad.json").write_text(json.dumps({"session_id": "P1", "metadata": {"recorder_session": "rec-001", "speakers": [{"speaker_id": "spk1"}]},
+                                               "segments": [seg("spk1", 1, 3)]}))
+    (pdir / "draft.json").unlink()
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "not aligned" in str(e.value)
+
+
+def test_a_speaker_without_a_device_is_refused_even_when_work_exists(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    vad["segments"].append(seg("ghost", 1, 2))
+    vad["metadata"]["speakers"].append({"speaker_id": "ghost"})
+    (pdir / "vad.json").write_text(json.dumps(vad))
+    with pytest.raises(HTTPException) as e:
+        opened(sdir, pil)
+    assert "ghost" in e.value.detail
+
+
+def test_a_declared_speaker_without_aligned_audio_is_refused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    (sdir / "aligned" / "spk2.wav").unlink()
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "spk2" in str(e.value)
+
+
+def test_draft_that_misses_a_speaker_is_refused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    d = json.loads((pdir / "draft.json").read_text())
+    d["segments"] = [g for g in d["segments"] if g["speaker_id"] != "spk2"]
+    (pdir / "draft.json").write_text(json.dumps(d))
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "no turns for ['spk2']" in str(e.value)
+
+
+def test_draft_made_from_another_vad_is_refused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    vad["segments"][0]["end"] = 2.9                                # vad.json regenerated after the draft was made
+    (pdir / "vad.json").write_text(json.dumps(vad))
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "different vad.json" in str(e.value)
+
+
+def test_draft_made_before_a_realignment_is_refused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    (sdir / "aligned" / "alignment.json").write_text(json.dumps({"start_chirp_at_s": 0.6}))
+    with pytest.raises(SystemExit) as e:
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert "aligned again" in str(e.value)
+
+
+def test_a_draft_without_provenance_is_a_warning_not_a_refusal(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, draft=None)
+    (pdir / "draft.json").write_text(json.dumps(make_draft(vad, sdir, pdir, with_source=False)))
+    P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert any("provenance cannot be verified" in w for w in opened(sdir, pil)["pilot"]["warnings"])
+
+
+@pytest.mark.parametrize("what", ["vad", "alignment"])
+def test_resume_refuses_when_the_files_changed_since_the_work_began(tmp_path, what):
+    sdir, pdir, pil, vad = build(tmp_path, draft=None)           # no draft: only the work file ties the files together
+    rev = page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    if what == "vad":
+        vad["segments"][0]["end"] = 2.9
+        (pdir / "vad.json").write_text(json.dumps(vad))
+    else:
+        (sdir / "aligned" / "alignment.json").write_text(json.dumps({"start_chirp_at_s": 0.9}))
+    with pytest.raises(SystemExit):
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    with pytest.raises(HTTPException):
+        opened(sdir, pil)
+    with pytest.raises(HTTPException):
+        page_save(sdir, pil, [], rev)                                 # and nothing is written over the old work
+
+
+def test_resume_on_another_recording_is_refused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    other = P.Pilot(pil.dir, "P1", "r1", False, "S2", sdir)
+    with pytest.raises(HTTPException) as e:
+        opened(sdir, other)
+    assert "was started on recording 'S1'" in e.value.detail
+
+
+def test_clean_resume_works(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rev = page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    assert opened(sdir, pil)["transcript"]["rev"] == rev
+
+
+def test_missing_audio_on_resume_never_drops_work(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    page_save(sdir, pil, segs, 0)
+    before = pil.work.read_bytes()
+    (sdir / "aligned" / "spk2.wav").unlink()
+    with pytest.raises(SystemExit):
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    with pytest.raises(HTTPException):
+        page_save(sdir, pil, [s for s in segs if s["device"] == "spk1"], 1)
+    assert pil.work.read_bytes() == before
+
+
+# ---------------- 2. (pilot) unreadable work file ----------------
+def test_unreadable_work_file_is_not_a_fresh_start(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rev = page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], rev)
+    pil.work.write_text("{cut off")
+    with pytest.raises(HTTPException) as e:
+        opened(sdir, pil)
+    assert e.value.status_code == 409
+    with pytest.raises(SystemExit):
+        P.check_ready(pil, meta_of(sdir), have_of(sdir))
+    with pytest.raises(HTTPException):
+        page_save(sdir, pil, [], 0)
+    assert pil.work.read_text() == "{cut off"
+    assert "Restored work_r1.json" in fsio.recover(pil.work)
+    assert opened(sdir, pil)["transcript"]["rev"] == 1
+
+
+# ---------------- 6. (pilot) retries ----------------
+def test_pilot_retry_after_the_work_file_failed_is_accepted(tmp_path, monkeypatch):
+    sdir, pdir, pil, vad = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    real = P.write_atomic
+    monkeypatch.setattr(P, "write_atomic", lambda path, *a, **k: (_ for _ in ()).throw(OSError("full")) if path == pil.work else real(path, *a, **k))
+    with pytest.raises(OSError):
+        page_save(sdir, pil, segs, 0)
+    monkeypatch.setattr(P, "write_atomic", real)
+    assert page_save(sdir, pil, segs, 0) == 1
+
+
+def test_pilot_retry_of_a_save_whose_answer_was_lost(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    assert page_save(sdir, pil, segs, 0) == 1
+    pil.final.unlink()
+    assert page_save(sdir, pil, segs, 0) == 1 and pil.final.exists()
+    segs[0]["text"] = "changed"
+    with pytest.raises(HTTPException) as e:
+        page_save(sdir, pil, segs, 0)                                # a different save with the old rev is a real conflict
+    assert e.value.status_code == 409
+
+
+def test_work_file_backups_are_kept(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    rev = 0
+    for i in range(3):
+        segs[0]["text"] = f"v{i}"
+        rev = page_save(sdir, pil, segs, rev)
+    assert json.loads((pdir / "work_r1.json.bak1").read_text())["segments"][0]["text"] == "v1"
+
+
+# ---------------- optional: against the real HAI001 corpus package ----------------
+CORPUS = Path(__file__).resolve().parents[2] / "HAI001-dataset"
+
+
+@pytest.mark.skipif(not (CORPUS / "corpus" / "overlap.py").is_file(), reason="../HAI001-dataset is not next to this repo")
+def test_with_the_real_corpus_package(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CORPUS))
+    from corpus import overlap, validate
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=[seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4)])
+    P.save(pil, meta_of(sdir), {"rev": 0, "segments": opened(sdir, pil)["transcript"]["segments"]}, overlap, have_of(sdir))
+    assert [g["overlap"] for g in exported(pil)["segments"]] == [False, False]
+    assert not [i for i in P.qa(pil, validate, overlap) if i["code"].startswith("overlap")]

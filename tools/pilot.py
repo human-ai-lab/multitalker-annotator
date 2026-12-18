@@ -16,9 +16,20 @@ The working segments are turns: the draft's turns, or, without a draft, the VAD 
 joined across gaps of up to MERGE_GAP_S (the protocol's turn rule). A turn is flagged when any VAD segment
 inside it was flagged crosstalk_suspect; that flagged turn is what the review queue shows.
 
+Turns and speech are kept apart. A turn is the unit that gets text and may contain short pauses; the speech is the
+VAD segments, corrected, and is stored per device in the work file (`speech`) and exported as the top-level `speech`
+list. overlap / overlap_with of a turn are derived from those intervals with corpus.overlap, so a speaker talking
+entirely inside another speaker's pause gives no overlap. `segments` stay the turns, which is what `corpus validate`
+reads; it recomputes overlap from the turns' edges, so QA (qa()) checks the flags against `speech` itself.
+
 Nothing is invented on export: no emotion (HAI001's is a self-report), language "ja" and no spans
-(language_spans is not one of the three tasks), overlap / overlap_with derived from the timestamps with
-corpus.overlap, the same function `corpus validate` checks them against.
+(language_spans is not one of the three tasks). `metadata.annotation` says who wrote the file (annotator and role).
+
+The primary and the independent second annotation never mix: work_<annotator>.json records its role, the exports are
+stamped, and a run that would resume or overwrite another annotator's (or the other role's) file refuses. On startup
+and on every open the page checks the recording identity, the alignment, where draft.json came from (`source`, written
+by tools.asr_draft) and that every speaker has a device and aligned audio; the work file stores fingerprints of
+vad.json, draft.json and the alignment, and refuses to resume when one has changed.
 """
 from __future__ import annotations
 
@@ -37,6 +48,8 @@ from pathlib import Path
 
 from fastapi import APIRouter, Body, HTTPException
 
+from tools import fsio
+
 TASKS = ("segmentation_review", "transcription", "qa")
 MERGE_GAP_S = 1.0           # protocol: ASR draft on VAD turns merged across gaps up to 1 s
 OVERLAP_TOL_S = 0.05        # corpus.validate's default tolerance
@@ -53,6 +66,11 @@ class Pilot:
     annotator: str
     second: bool = False  # write final_b.json (the independent second annotation) instead of final.json
     session: str = ""     # folder name of the recording this pilot session belongs to: the only one the page may open
+    rec: Path | None = None  # that recording's folder (for aligned/alignment.json); None skips the alignment checks
+
+    @property
+    def role(self) -> str:
+        return "second" if self.second else "primary"
 
     @property
     def sdir(self) -> Path:
@@ -61,7 +79,8 @@ class Pilot:
     @property
     def workspace(self) -> str:
         """Stable id of this workspace (the browser keeps timer state per workspace, not per port)."""
-        return hashlib.sha1(str(self.sdir.resolve()).encode()).hexdigest()[:10]
+        key = f"{self.sdir.resolve()}|{self.annotator}|{self.role}"   # two annotators in one browser must not share a timer
+        return hashlib.sha1(key.encode()).hexdigest()[:10]
 
     @property
     def work(self) -> Path:
@@ -95,24 +114,29 @@ def import_corpus(path: Path | None):
 
 # ---------------- files ----------------
 def read_json(path: Path) -> dict | None:
+    """The JSON object in `path`, None when there is no such file; a file that exists but cannot be read is an error
+    (409), never "not there"."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        return fsio.read_doc(path, "Move it away or restore it, then start again.")
+    except fsio.Unreadable as e:
+        raise HTTPException(409, str(e))
+
+
+write_atomic = fsio.write_atomic
+
+
+def sha1_file(path: Path) -> str | None:
+    try:
+        return hashlib.sha1(path.read_bytes()).hexdigest()
+    except OSError:
         return None
-    except ValueError as e:
-        raise HTTPException(500, f"{path.name} is not valid JSON: {e}")
 
 
-def write_atomic(path: Path, text: str) -> None:
-    """Write via a fresh temp file in the same folder (mkstemp: exclusive, never follows a planted link)."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def fingerprints(p: Pilot) -> dict:
+    """What the work is tied to: if vad.json, draft.json or the alignment changes, the timestamps / text in the work
+    file no longer mean what they meant when it was written."""
+    return {"vad": sha1_file(p.sdir / "vad.json"), "draft": sha1_file(p.sdir / "draft.json"),
+            "alignment": sha1_file(p.rec / "aligned" / "alignment.json") if p.rec else None}
 
 
 def device_map(meta: dict) -> dict[str, str]:
@@ -139,7 +163,13 @@ def _flagged(vad: dict, spk: str, a: float, b: float) -> bool:
                for g in vad["segments"])
 
 
-def initial_segments(p: Pilot, meta: dict, vad: dict, draft: dict | None, new_id) -> tuple[list[dict], list[str]]:
+def turn_id(p: Pilot, device: str, start: float, end: float) -> str:
+    """The id of an initial turn: from its place, so opening the page twice (or a save arriving before any work file
+    exists) sees the same ids and the work file can tell which turn the annotator edited."""
+    return hashlib.sha1(f"{p.pid}|{device}|{start:.3f}|{end:.3f}".encode()).hexdigest()[:16]
+
+
+def initial_segments(p: Pilot, meta: dict, vad: dict, draft: dict | None) -> tuple[list[dict], list[str]]:
     """Turns from the draft (text prefilled) or from the VAD, mapped onto the page's devices. Second value: warnings.
     Raises ValueError if a speaker has no device: a partial transcript would be saved as if it were whole."""
     dev, warn = device_map(meta), []
@@ -155,37 +185,121 @@ def initial_segments(p: Pilot, meta: dict, vad: dict, draft: dict | None, new_id
                          "Name each iPad's device (or its participant ID) like the speaker id.")
     out = []
     for t in turns:
-        out.append({"id": new_id(), "device": dev[t["speaker_id"]], "start": t["start"], "end": t["end"], "text": t["text"],
+        d = dev[t["speaker_id"]]
+        out.append({"id": turn_id(p, d, t["start"], t["end"]), "device": d, "start": t["start"], "end": t["end"], "text": t["text"],
                     "flag": FLAG if t["flag"] else "", "reviewed": False})
     out.sort(key=lambda s: (s["start"], s["device"]))
     return out, warn
 
 
 def load_work(p: Pilot) -> dict | None:
+    """The annotator's working file; None if there is none yet; an unreadable one is an error (409)."""
     t = read_json(p.work)
     if t is None:
         return None
-    segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
-             "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} for g in t.get("segments", [])]
-    return {"rev": int(t.get("rev", 0)), "segments": segs}
+    try:
+        raw = t.get("segments", [])
+        segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
+                 "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} for g in raw]
+        return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""),
+                "speech": t.get("speech") if isinstance(t.get("speech"), dict) else None,
+                "annotator": t.get("annotator"), "second": t.get("second"), "session": t.get("session"),
+                "fingerprints": t.get("fingerprints") if isinstance(t.get("fingerprints"), dict) else None}
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise HTTPException(409, fsio.describe(p.work, f"bad segment data: {e}", "Restore the newest backup with --recover."))
 
 
-def state(p: Pilot, meta: dict, new_id) -> dict:
+# ---------------- speech intervals ----------------
+# The page edits TURNS (the draft's turns: one speaker's VAD segments joined across pauses up to 1 s, the unit that
+# gets text). The speech itself is the VAD segments, corrected, and it has gaps inside a turn. The work file keeps both:
+# `segments` are the turns, `speech` is per device the corrected speech intervals. Overlap is computed from the speech,
+# so a speaker talking entirely inside another speaker's pause is not overlap.
+def _merge(iv: list) -> list[list[float]]:
+    out: list[list[float]] = []
+    for a, b in sorted([float(x[0]), float(x[1])] for x in iv if x[1] > x[0]):
+        if out and a <= out[-1][1] + 1e-9:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _clip(iv: list, a: float, b: float) -> list[list[float]]:
+    return [[max(x, a), min(y, b)] for x, y in iv if min(y, b) > max(x, a)]
+
+
+def _subtract(a: float, b: float, iv: list) -> list[list[float]]:
+    """[a, b] minus the union of `iv`."""
+    out, cur = [], a
+    for x, y in _merge(iv):
+        if y <= cur:
+            continue
+        if x >= b:
+            break
+        if x > cur:
+            out.append([cur, x])
+        cur = max(cur, y)
+    if cur < b:
+        out.append([cur, b])
+    return out
+
+
+def initial_speech(meta: dict, vad: dict) -> dict[str, list]:
+    """device -> the VAD segments of that device's speaker, merged."""
+    dev = device_map(meta)
+    per: dict[str, list] = {}
+    for g in vad["segments"]:
+        d = dev.get(g["speaker_id"])
+        if d:
+            per.setdefault(d, []).append([g["start"], g["end"]])
+    return {d: _merge(iv) for d, iv in per.items()}
+
+
+def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[dict], parents: dict[str, str]) -> dict[str, list]:
+    """The speech intervals after the annotator's edit of the turns.
+
+    A turn that existed before (or is a split-off half of one: `parents[new id] = old id`) keeps the speech it had
+    inside its new edges; what it gained at its edges, where no turn of that device was before, is speech (it was
+    dragged out over it); pauses inside it stay pauses. A turn with no ancestor (added on the page) is speech
+    throughout. Merging two turns makes the stretch between them speech: the annotator joined them."""
+    old = {g["id"]: g for g in prev_turns}
+    out: dict[str, list] = {}
+    for d in {g["device"] for g in new_turns}:
+        cover = _merge([[g["start"], g["end"]] for g in prev_turns if g["device"] == d])
+        ps = prev_speech.get(d, [])
+        parts: list = []
+        for g in (g for g in new_turns if g["device"] == d):
+            anc = old.get(g["id"]) or old.get(parents.get(g["id"], ""))
+            if anc is not None and anc["device"] == d:
+                parts += _clip(ps, g["start"], g["end"]) + _subtract(g["start"], g["end"], cover)
+            else:
+                parts.append([g["start"], g["end"]])
+        out[d] = [[round(a, 3), round(b, 3)] for a, b in _merge(parts)]
+    return out
+
+
+def state(p: Pilot, meta: dict, have=None) -> dict:
     """What the page loads: the working segments plus the facts the pilot bar needs."""
     vad = read_json(p.sdir / "vad.json")
     if vad is None:
         raise HTTPException(404, f"{p.sdir / 'vad.json'} not found: run `python -m corpus vad session.json -o {p.sdir / 'vad.json'}` first.")
+    draft = read_json(p.sdir / "draft.json")
     work, warnings = load_work(p), []
     if work is None:
         try:
-            segs, warnings = initial_segments(p, meta, vad, read_json(p.sdir / "draft.json"), new_id)
+            segs, warnings = initial_segments(p, meta, vad, draft)
         except ValueError as e:
             raise HTTPException(409, str(e))
         work = {"rev": 0, "segments": segs}
+    errs, warns = problems(p, meta, vad, draft, work if work["rev"] else None, have)
+    if errs:
+        raise HTTPException(409, " ".join(errs))
+    warnings += warns
     n_flag = sum(1 for g in vad["segments"] if (g.get("vad") or {}).get("flag") == FLAG)
-    return {"pilot": {"id": p.pid, "workspace": p.workspace, "annotator": p.annotator, "second": p.second, "tasks": list(TASKS), "warnings": warnings,
+    return {"pilot": {"id": p.pid, "workspace": p.workspace, "annotator": p.annotator, "second": p.second, "role": p.role,
+                      "tasks": list(TASKS), "warnings": warnings,
                       "vad_segments": len(vad["segments"]), "vad_flagged": n_flag, "final": p.final.name},
-            "transcript": work}
+            "transcript": {"rev": work["rev"], "segments": work["segments"]}}
 
 
 def missing_tracks(work: dict, have) -> list[str]:
@@ -194,51 +308,177 @@ def missing_tracks(work: dict, have) -> list[str]:
     return sorted({g["device"] for g in work["segments"]} - set(have))
 
 
+# ---------------- startup / resume checks ----------------
+def problems(p: Pilot, meta: dict, vad: dict, draft: dict | None, work: dict | None, have=None) -> tuple[list[str], list[str]]:
+    """(errors, warnings) about this workspace. Errors stop the page from opening (and saving); they are checked at
+    startup and again on every open, so a resumed session cannot quietly run on different files than it started with.
+
+    Recording identity, alignment, where the draft came from, and that every speaker has a device and audio."""
+    errs, warns = [], []
+    fp = fingerprints(p)
+    dev = device_map(meta)
+    # -- recording identity
+    made_for, mine = (vad.get("metadata") or {}).get("recorder_session"), meta.get("session_id")
+    if made_for and mine and made_for != mine:
+        errs.append(f"vad.json was made for recording {made_for!r}, but {p.session or 'this folder'} is {mine!r}: "
+                    "its timestamps do not belong to this audio.")
+    elif not made_for:
+        warns.append("vad.json does not say which recording it was made for (metadata.recorder_session): "
+                     "its timestamps cannot be checked against this audio.")
+    # -- alignment
+    if p.rec is not None and fp["alignment"] is None:
+        errs.append("The recording is not aligned (aligned/alignment.json is missing): run `python -m tools.align` in the "
+                    "recorder repo first. Pilot timestamps only mean something on the aligned timeline, even with one device.")
+    # -- speaker coverage
+    speakers = {g["speaker_id"] for g in vad["segments"]} | {x["speaker_id"] for x in (vad.get("metadata") or {}).get("speakers", [])}
+    unknown = sorted(speakers - set(dev))
+    if unknown:
+        errs.append(f"Speakers {unknown} in vad.json have no matching device in this recording "
+                    "(name each iPad's device, or its participant ID, like the speaker id).")
+    if have is not None:
+        silent = sorted({dev[s] for s in speakers if s in dev} - set(have))
+        if silent:
+            errs.append(f"No aligned audio for {silent} (aligned/<device>.wav is missing): run `python -m tools.align` again.")
+    # -- draft provenance and coverage
+    if draft is not None:
+        spoken = {g["speaker_id"] for g in vad["segments"]}
+        in_draft = {g["speaker_id"] for g in draft.get("segments", [])}
+        if draft.get("session_id") not in (None, vad.get("session_id")):
+            errs.append(f"draft.json is for session {draft.get('session_id')!r} but vad.json is {vad.get('session_id')!r}.")
+        if in_draft - speakers:
+            errs.append(f"draft.json has speakers {sorted(in_draft - speakers)} that vad.json does not.")
+        if spoken - in_draft:
+            errs.append(f"draft.json has no turns for {sorted(spoken - in_draft)}, who speak in vad.json: "
+                        "their speech would be missing from the export.")
+        src = draft.get("source")
+        if not isinstance(src, dict):
+            warns.append("draft.json does not record which vad.json and alignment it was made from "
+                         "(it predates that check): its provenance cannot be verified.")
+        else:
+            if src.get("vad_sha1") != fp["vad"]:
+                errs.append("draft.json was made from a different vad.json than the one here: its turns do not belong to it.")
+            if src.get("alignment_sha1") and fp["alignment"] and src["alignment_sha1"] != fp["alignment"]:
+                errs.append("draft.json was made before the recording was aligned again: its timestamps no longer fit.")
+    # -- resume
+    if work is not None:
+        if work.get("session") and p.session and work["session"] != p.session:
+            errs.append(f"{p.work.name} was started on recording {work['session']!r}, not {p.session!r}.")
+        was = work.get("fingerprints")
+        if was:
+            names = {"vad": "vad.json", "draft": "draft.json", "alignment": "the alignment"}
+            for k, label in names.items():
+                if was.get(k) != fp[k]:
+                    errs.append(f"{label} changed since {p.work.name} was started: the saved work no longer matches it. "
+                                f"Restore {label}, or move {p.work.name} away to start again.")
+    errs += authorship_errors(p, work)
+    return errs, warns
+
+
+def authorship_errors(p: Pilot, work: dict | None) -> list[str]:
+    """The primary and the independent second annotation must be two people's separate files: refuse to resume or
+    overwrite anything another annotator, or the other role, wrote."""
+    errs, role = [], p.role
+    if work is not None:
+        if work.get("annotator") not in (None, p.annotator):
+            errs.append(f"{p.work.name} was written by {work['annotator']!r}, not {p.annotator!r}.")
+        if work.get("second") is not None and bool(work["second"]) != p.second:
+            was = "second" if work["second"] else "primary"
+            errs.append(f"{p.work.name} is {p.annotator}'s {was} annotation, but this run is the {role} one: one annotator cannot "
+                        "do both. The independent second annotation needs a different annotator id.")
+    mine = read_json(p.final)
+    if mine is not None:
+        ann = (mine.get("metadata") or {}).get("annotation")
+        if ann:
+            if ann.get("annotator") != p.annotator or ann.get("role") != role:
+                errs.append(f"{p.final.name} was written by {ann.get('annotator')!r} as the {ann.get('role')} annotation: "
+                            f"this run ({p.annotator!r}, {role}) will not overwrite it.")
+        elif work is None:
+            errs.append(f"{p.final.name} already exists without an author mark and there is no {p.work.name} here: "
+                        "it will not be overwritten.")
+    other = read_json(p.sdir / ("final.json" if p.second else "final_b.json"))
+    oa = ((other or {}).get("metadata") or {}).get("annotation") or {}
+    if oa.get("annotator") == p.annotator:
+        errs.append(f"{p.annotator!r} already wrote the {oa.get('role')} annotation of this session: the {role} one must be "
+                    "by a different annotator.")
+    return errs
+
+
 def check_ready(p: Pilot, meta: dict, have) -> None:
-    """Startup check (raises SystemExit): speakers map to devices, and every device used has its aligned audio."""
-    vad = read_json(p.sdir / "vad.json")
-    if vad is None:
-        raise SystemExit(f"{p.sdir / 'vad.json'} not found.")
-    work = load_work(p)
+    """Startup check (raises SystemExit): the same checks the page makes on every open, so a bad setup stops here
+    with a message instead of in the browser."""
+    try:
+        vad = read_json(p.sdir / "vad.json")
+        if vad is None:
+            raise SystemExit(f"{p.sdir / 'vad.json'} not found.")
+        draft = read_json(p.sdir / "draft.json")
+        work = load_work(p)
+    except HTTPException as e:
+        raise SystemExit(str(e.detail))
     if work is None:
         try:
-            work = {"segments": initial_segments(p, meta, vad, read_json(p.sdir / "draft.json"), lambda: "x")[0]}
+            work = {"rev": 0, "segments": initial_segments(p, meta, vad, draft)[0]}
         except ValueError as e:
             raise SystemExit(str(e))
     miss = missing_tracks(work, have)
+    errs, warns = problems(p, meta, vad, draft, work if work["rev"] else None, have)
     if miss:
-        raise SystemExit(f"No audio for {miss} on this timeline (aligned/<device>.wav is missing): "
-                         "run `python -m tools.align` on the session again.")
+        errs.append(f"No audio for {miss} on this timeline (aligned/<device>.wav is missing): "
+                    "run `python -m tools.align` on the session again.")
+    for w in warns:
+        print(f"  ! {w}")
+    if errs:
+        raise SystemExit("\n".join(errs))
 
 
 # ---------------- save + export ----------------
-def to_session(p: Pilot, meta: dict, vad: dict, segs: list[dict], overlap) -> dict:
-    """The annotator's segments as session JSON, with the metadata of vad.json."""
+def to_session(p: Pilot, meta: dict, vad: dict, segs: list[dict], overlap, speech: dict, rev: int = 0) -> dict:
+    """The annotator's turns as session JSON, with the metadata of vad.json.
+
+    `segments` are the turns (text, one per turn: what corpus.validate and the agreement measures read). `speech` lists
+    the corrected speech intervals of every turn, and `overlap` / `overlap_with` of a turn come from those intervals, not
+    from the turn's edges: a speaker inside another speaker's pause gives no overlap. `metadata.annotation` says who
+    wrote this file and in which role."""
     vad_spk = {g["speaker_id"] for g in vad["segments"]} | {x["speaker_id"] for x in vad.get("metadata", {}).get("speakers", [])}
     spk = {d: s for s, d in device_map(meta).items() if s in vad_spk}  # device -> the speaker id vad.json uses
-    out = []
+    out, ivs, owner = [], [], []
     for s in sorted(segs, key=lambda s: (s["start"], s["device"])):
-        out.append({"id": s["id"], "speaker_id": spk.get(s["device"], s["device"]), "start": s["start"], "end": s["end"],
+        sp = spk.get(s["device"], s["device"])
+        out.append({"id": s["id"], "speaker_id": sp, "start": s["start"], "end": s["end"],
                     "text": s["text"].strip(), "language": "ja"})
-    real = overlap.segment_overlaps(out, OVERLAP_TOL_S)
+        parts = _clip(speech.get(s["device"], []), s["start"], s["end"]) or [[s["start"], s["end"]]]
+        for k, (a, b) in enumerate(parts):
+            ivs.append({"id": f"{s['id']}.{k}", "turn": s["id"], "speaker_id": sp, "start": round(a, 3), "end": round(b, 3)})
+            owner.append(len(out) - 1)
+    real = overlap.segment_overlaps(ivs, OVERLAP_TOL_S)
+    with_: list[set] = [set() for _ in out]
+    for j, o in enumerate(owner):
+        with_[o] |= set(real[j])
     for i, g in enumerate(out):
-        g["overlap"] = bool(real[i])
-        g["overlap_with"] = sorted(real[i])
+        g["overlap"] = bool(with_[i])
+        g["overlap_with"] = sorted(with_[i])
     md = dict(vad.get("metadata", {}))
-    return {"session_id": vad.get("session_id", p.pid), "metadata": md, "segments": out}
+    md["annotation"] = {"annotator": p.annotator, "role": p.role, "work_rev": rev,
+                        "saved_at": datetime.now().isoformat(timespec="seconds")}
+    return {"session_id": vad.get("session_id", p.pid), "metadata": md, "segments": out, "speech": ivs}
 
 
-def save(p: Pilot, meta: dict, body: dict, overlap) -> int:
+def _digest(segs: list[dict], speech: dict) -> str:
+    return hashlib.sha1(json.dumps([segs, speech], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
     raw = body.get("segments")
     if not isinstance(raw, list) or len(raw) > MAX_SEGMENTS:
         raise HTTPException(400, "bad segments")
-    segs = []
+    segs, parents = [], {}
     for r in raw:
         try:
             s, e, dev = round(float(r["start"]), 3), round(float(r["end"]), 3), r["device"]
             seg = {"id": re.sub(r"[^\w-]", "", str(r["id"]))[:32], "device": dev, "start": s, "end": e,
                    "text": str(r.get("text") or "")[:MAX_TEXT],
                    "flag": FLAG if r.get("flag") == FLAG else "", "reviewed": bool(r.get("reviewed"))}
+            if r.get("from"):
+                parents[seg["id"]] = re.sub(r"[^\w-]", "", str(r["from"]))[:32]
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, "bad segment")
         if dev not in meta["devices"] or not (0 <= s < e) or not seg["id"]:
@@ -247,27 +487,81 @@ def save(p: Pilot, meta: dict, body: dict, overlap) -> int:
     vad = read_json(p.sdir / "vad.json")
     if vad is None:
         raise HTTPException(404, "vad.json not found")
+    draft = read_json(p.sdir / "draft.json")
     with _lock:  # one server per annotator and session: the work file is only written here
-        rev = (load_work(p) or {"rev": 0})["rev"]
+        work = load_work(p)
+        errs, _ = problems(p, meta, vad, draft, work if work and work["rev"] else None, have)
+        if errs:
+            raise HTTPException(409, " ".join(errs))
+        rev = work["rev"] if work else 0
+        if work is not None and work["speech"] is not None:
+            prev_turns, prev_speech = work["segments"], work["speech"]
+        elif work is not None:   # a work file from before speech was kept: whole turns, as they were exported then
+            prev_turns = work["segments"]
+            prev_speech = {d: _merge([[g["start"], g["end"]] for g in prev_turns if g["device"] == d]) for d in meta["devices"]}
+        else:                    # nothing saved yet: what the page was shown, the turns and the VAD segments under them
+            try:
+                prev_turns = initial_segments(p, meta, vad, draft)[0]
+            except ValueError as e:
+                raise HTTPException(409, str(e))
+            prev_speech = initial_speech(meta, vad)
+        speech = reconcile_speech(prev_turns, prev_speech, segs, parents)
+        digest = _digest(segs, speech)
         if body.get("rev") != rev:  # another window of the same annotator saved in between
+            if work is not None and work["digest"] == digest and body.get("rev") == rev - 1:
+                _export(p, meta, vad, segs, overlap, speech, rev)   # this very save, retried after its answer was lost
+                return rev
             raise HTTPException(409, "transcript changed elsewhere")
         rev += 1
-        doc = {"version": 1, "annotator": p.annotator, "rev": rev, "saved_at": datetime.now().isoformat(timespec="seconds"),
-               "segments": segs}
-        # Both documents are built first and the export is written before the work file, whose rev is the commit:
-        # whatever fails, the page's retry (same rev) is accepted and the export is never behind the work file.
-        final_text = json.dumps(to_session(p, meta, vad, segs, overlap), indent=1, ensure_ascii=False)
-        write_atomic(p.final, final_text)
-        write_atomic(p.work, json.dumps(doc, indent=1, ensure_ascii=False))
+        doc = {"version": 1, "annotator": p.annotator, "second": p.second, "session": p.session, "rev": rev, "digest": digest,
+               "fingerprints": fingerprints(p), "saved_at": datetime.now().isoformat(timespec="seconds"),
+               "segments": segs, "speech": speech}
+        # The export is written before the work file, whose rev is the commit: whatever fails, the page's retry (same
+        # rev) is accepted and the export is never behind the work file.
+        _export(p, meta, vad, segs, overlap, speech, rev)
+        write_atomic(p.work, json.dumps(doc, indent=1, ensure_ascii=False), backup=True)
     return rev
 
 
-def qa(p: Pilot, validate) -> list[dict]:
-    """`corpus validate`'s checks on what is saved so far. The segment id is the page's own, to jump to."""
+def _export(p: Pilot, meta: dict, vad: dict, segs: list[dict], overlap, speech: dict, rev: int) -> None:
+    write_atomic(p.final, json.dumps(to_session(p, meta, vad, segs, overlap, speech, rev), indent=1, ensure_ascii=False))
+
+
+def qa(p: Pilot, validate, overlap=None) -> list[dict]:
+    """`corpus validate`'s checks on what is saved so far. The segment id is the page's own, to jump to.
+
+    validate recomputes overlap from the turns' edges; the export's overlap comes from its `speech` intervals, so
+    validate is given the session without the overlap fields and the flags are checked against `speech` here."""
     final = read_json(p.final)
     if final is None:
         raise HTTPException(409, f"{p.final.name} has not been written yet: nothing saved to check.")
-    return [{"level": i.level, "code": i.code, "message": i.message, "segment": i.segment} for i in validate.validate_session(final)]
+    issues = []
+    if "speech" in final and overlap is not None:
+        issues += check_overlap_flags(final, overlap)
+        final = dict(final, segments=[{k: v for k, v in g.items() if k not in ("overlap", "overlap_with")} for g in final["segments"]])
+    return issues_of(validate.validate_session(final)) + issues
+
+
+def issues_of(found) -> list[dict]:
+    return [{"level": i.level, "code": i.code, "message": i.message, "segment": i.segment} for i in found]
+
+
+def check_overlap_flags(final: dict, overlap) -> list[dict]:
+    real = overlap.segment_overlaps(final["speech"], OVERLAP_TOL_S)
+    turns: dict[str, set] = {g["id"]: set() for g in final["segments"]}
+    for j, iv in enumerate(final["speech"]):
+        if iv.get("turn") in turns:
+            turns[iv["turn"]] |= set(real[j])
+    out = []
+    for g in final["segments"]:
+        want = turns[g["id"]]
+        if "overlap" in g and bool(g["overlap"]) != bool(want):
+            out.append({"level": "warn", "code": "overlap_flag_mismatch", "segment": g["id"],
+                        "message": f"annotated overlap={g['overlap']} but the speech intervals give {sorted(want) or 'none'}"})
+        elif g.get("overlap_with") is not None and set(g["overlap_with"]) != want:
+            out.append({"level": "warn", "code": "overlap_with_mismatch", "segment": g["id"],
+                        "message": f"annotated {sorted(g['overlap_with'])} vs the speech intervals {sorted(want)}"})
+    return out
 
 
 def _csv_row(*cells) -> str:
@@ -314,12 +608,12 @@ def log_time(p: Pilot, body: dict) -> dict:
     return {"logged": minutes}
 
 
-def make_router(p: Pilot, validate) -> APIRouter:
+def make_router(p: Pilot, validate, overlap=None) -> APIRouter:
     r = APIRouter()
 
     @r.get("/api/pilot/qa")
     def qa_route():
-        return {"issues": qa(p, validate)}
+        return {"issues": qa(p, validate, overlap)}
 
     @r.post("/api/pilot/timelog")
     def timelog_route(body: dict = Body(...)):
