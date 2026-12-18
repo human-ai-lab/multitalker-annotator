@@ -177,6 +177,24 @@ Everything is saved as you type, in `aligned/` if the session is aligned and in 
 Align a session before you transcribe it. A transcript made on the unaligned tracks stays in the session
 folder and is not moved onto the aligned timeline.
 
+**Your work is protected:**
+
+- *A missing track.* If a device's audio is gone (a deleted or not-yet-aligned WAV), the page cannot show that
+  speaker, but their segments are **kept** in `transcript.json` on every save and a banner says how many are
+  hidden. They come back when the audio does.
+- *Unreadable is not new.* No `transcript.json` means a new transcript. A file that exists but cannot be read
+  (cut off, not JSON) is never treated as new: the page says so, the session list shows "transcript unreadable",
+  and nothing is saved over it.
+- *Backups.* Before each save the previous readable `transcript.json` is kept as `transcript.json.bak1` (the three
+  newest: `.bak1` .. `.bak3`). Restore with `python -m tools.annotate --recover <session folder>`: the unreadable
+  file is moved aside to `transcript.json.corrupt-<time>` (never deleted) and the newest readable backup is put in
+  its place. In pilot mode the same applies to `work_<annotator>.json` (add `--pilot`, `--pilot-id`, `--annotator`).
+- *Retries.* `transcript.tsv` is written first and `transcript.json` last; the JSON's revision is the commit. If a
+  save fails half way, the page's retry is accepted. A retry of a save that did go through (its answer was lost) is
+  recognised and is not reported as "changed in another window".
+- *Default emotion.* A new segment starts with the emotion tapped for the longest **total** time inside it (two
+  2 s stretches of one emotion beat one 3 s stretch of another; a tie goes to the one tapped first).
+
 To see the drafted よみ and romaji for a sentence without opening the page:
 
 ```bash
@@ -184,6 +202,19 @@ To see the drafted よみ and romaji for a sentence without opening the page:
 # きょう は とうきょう へ いきます。
 # kyou wa toukyou e ikimasu.
 ```
+
+## Tests
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+All fixtures are synthetic (tiny generated WAVs and hand-written JSON). Pilot tests use a stand-in with the logic of
+HAI001's `corpus.overlap`; a few tests also run against the real `../HAI001-dataset` and against the recorder
+(`../multitalker-recorder-annotator`, or `RECORDER_REPO=...`) when they are checked out, and are skipped otherwise.
+The recorder tests check that the files copied here (`emotions.js`, `draft_rttm.py`, `utterances.py`) are identical to
+the recorder's and that the recorder still writes what this tool reads.
 
 ## Pilot mode (three tasks, for the HAI001 pilot)
 
@@ -223,11 +254,37 @@ opened or saved while it runs.
 - Yomigana, pitch, romaji and emotions are hidden and not exported (HAI001's emotion is a self-report).
 
 Each annotator has their own working file (`PILOT/P1/work_r1.json`), so a second annotator never sees the first one's
-work. Every save rewrites `final.json` (or `final_b.json` with `--second`) as session JSON with `overlap` and
-`overlap_with` derived from the timestamps by `corpus.overlap`. Default mode (no `--pilot`) is unchanged.
+work. Every save rewrites `final.json` (or `final_b.json` with `--second`) as session JSON. Default mode (no `--pilot`)
+is unchanged.
 
-Known limits: turns are the draft's turns (VAD segments merged across gaps up to 1 s), so the gaps inside a turn count
-as speech in `final.json` and lower the VAD recall that `pilot-report` prints; `language` is always `ja` with no spans.
+**Primary and second annotation stay apart.** The work file records its role and the export is stamped with
+`metadata.annotation = {annotator, role, work_rev, saved_at}`. A run refuses to resume or overwrite a file that another
+annotator, or the other role, wrote: r2 without `--second` cannot overwrite r1's `final.json`; `r1 --second` cannot resume
+r1's primary work; and the independent second annotation must be by a different annotator than the primary. The timer
+state in the browser is kept per annotator and role.
+
+**Checks on startup and on every open** (a bad setup stops at the command line, or the page says why):
+the recording is the one `vad.json` was made for (`metadata.recorder_session`); the recording is aligned
+(`aligned/alignment.json`, even with one device); every speaker in `vad.json` has a device and aligned audio; `draft.json`
+has turns for every speaker and records where it came from (`source`: sha1 of `vad.json` and of the alignment, written by
+`tools.asr_draft`; an older draft only gets a warning). The work file stores fingerprints of `vad.json`, `draft.json` and
+the alignment: if one changed since the work began, it is not resumed (restore the file, or move `work_<annotator>.json`
+away to start again).
+
+**Turns and speech are kept apart.** A turn (the draft's turns: VAD segments merged across gaps up to 1 s) is what gets
+text; the speech inside it has gaps. The work file keeps the corrected speech intervals per device, and the export
+lists them as a top-level `speech` array (`id`, `turn`, `speaker_id`, `start`, `end`). A turn's `overlap` and
+`overlap_with` come from those intervals, so a speaker talking entirely inside another speaker's pause gives **zero
+overlap**. Editing a turn's edges moves the speech with it: pulled in, the speech is clipped; pulled out over new ground,
+that ground is speech; a split half inherits its parent's gaps (also a half cut from a half before the first cut was
+saved); a turn deleted, or pulled in at an edge, and brought back with Undo gets its speech back, because the work file keeps the
+speech of recently deleted turns and of the ground a turn was pulled in from (`removed`, forgotten on the next page load, never exported); a turn added on the page is speech throughout.
+
+Known limits: `segments` in `final.json` are the turns. A HAI001 `corpus` that does not read `speech` (before
+[HAI001-dataset#5](https://github.com/human-ai-lab/HAI001-dataset/pull/5)) recomputes overlap from the turns' edges: its
+`corpus validate` reports `overlap_flag_mismatch` warnings on a turn whose pause holds another speaker's speech, and its
+overlap statistics, VAD recall and agreement count the gaps inside a turn as speech. QA on the page checks the flags
+against `speech` and does not show them, with either corpus version. `language` is always `ja` with no spans.
 
 ## Project layout
 
@@ -238,7 +295,9 @@ tools/pilot.py        pilot mode (segmentation review, transcription, QA, timer)
 tools/asr_draft.py    ASR first draft for pilot mode
 tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
 tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
+tools/fsio.py         atomic writes, backups, unreadable-vs-new, --recover
 tools/common.py       session.json loader
+tests/                pytest suite (synthetic fixtures; recorder and HAI001 checks skip when absent)
 static/               annotate.html / .js / .css; emotions.js and app.css are copies of the recorder's
 docs/                 screenshots used in this README
 ```

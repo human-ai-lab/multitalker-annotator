@@ -25,7 +25,7 @@ import soundfile as sf
 import soxr
 
 from tools.common import load_session
-from tools.pilot import device_map, merge_turns
+from tools.pilot import device_map, merge_turns, sha1_file
 
 SR = 16000
 PAD_S = 0.2     # context around a turn: Whisper drops the first/last word of tightly cut clips
@@ -183,7 +183,9 @@ def main() -> None:
         segs.append(seg)
         print(f"[{i}/{len(turns)}] {t['speaker_id']} {t['start']:.1f}-{t['end']:.1f}{' (flagged)' if t['flag'] else ''}: {text}")
 
-    doc = {"session_id": vad.get("session_id", a.pilot_id), "asr": dict(asr_info, filter="v2"), "segments": segs}
+    # where this draft came from: the page refuses to open on a draft whose vad.json or alignment is no longer these
+    source = {"vad_sha1": sha1_file(vad_path), "alignment_sha1": sha1_file(align_json), "recorder_session": meta.get("session_id")}
+    doc = {"session_id": vad.get("session_id", a.pilot_id), "asr": dict(asr_info, filter="v2"), "source": source, "segments": segs}
     publish_new(out, json.dumps(doc, ensure_ascii=False, indent=1))
     empty, dropped = sum(not s["text"] for s in segs), sum("asr_dropped" in s for s in segs)
     print(f"Wrote {out}: {len(segs)} turns ({empty} with no text, {dropped} of them dropped as likely hallucinations). Now start the page with --pilot {a.pilot} --pilot-id {a.pilot_id}.")

@@ -75,6 +75,7 @@ const api = (p = "") => `/api/annotate/s/${encodeURIComponent(sid)}${p}`;
 const JSON_HEADERS = { "content-type": "application/json" };
 
 let info, tracks = [], segs = [], duration = 0.1, rev = 0;
+const WRITER = (globalThis.crypto?.randomUUID?.() ?? Math.random().toString(16).slice(2)).replaceAll("-", "").slice(0, 32);  // this page load: the server tells its own retry from another window
 let pps = 50, laneH = 96, t = 0;       // zoom (px per second), lane height (px), playhead (s)
 let sel = null, active = null, listen = "track", filter = null, showTapped = false;
 let drag = null, undo = [], textUndoFor = null;
@@ -134,13 +135,17 @@ const unrated = (s, keys) => keys.every((k) => (isFlag(k) ? !s[k] : s[k] == null
 // ---- emotion ----
 // Every segment has one. It starts as what the speaker had tapped during most of the segment while
 // recording (neutral when nothing was tapped) and from then on it is the annotator's to change.
+// "Most" is the longest TOTAL time per emotion (two 2 s stretches beat one 3 s stretch); a tie goes to the emotion
+// tapped first in the segment, then to the lower id. Same rule as _emotion_for in tools/annotate.py.
 function tappedEmotion(device, start, end) {
-  let best = DEFAULT_EMOTION, most = 0;
+  const total = {}, first = {};
   for (const [a, b, emo] of trackOf(device)?.emotions ?? []) {
     const ov = Math.min(end, b) - Math.max(start, a);
-    if (ov > most) { most = ov; best = emo; }
+    if (ov > 1e-9) { total[emo] = (total[emo] ?? 0) + ov; first[emo] = Math.min(first[emo] ?? Infinity, Math.max(start, a)); }
   }
-  return best;
+  const key = (k) => Math.round(total[k] * 1e6);
+  const emos = Object.keys(total).sort((x, y) => key(y) - key(x) || first[x] - first[y] || (x < y ? -1 : x > y ? 1 : 0));
+  return emos[0] ?? DEFAULT_EMOTION;
 }
 // An id that is no longer in emotions.js is kept as it is and shown by its id.
 const emoOf = (id) => PKIND[id] || EMO[id] || { id, en: id, ja: "", emoji: "", color: css.muted };
@@ -194,8 +199,8 @@ async function showPicker(error) {
     a.querySelector(".muted").textContent = [when, s.duration != null ? fmt(s.duration, 0) : "", s.tracks.join(", "),
       s.timeline === "aligned" ? "aligned" : ""].filter(Boolean).join(" · ");
     const flag = a.querySelector(".flag");
-    flag.textContent = s.segments ? `${s.done} / ${s.segments}` : "not started";
-    flag.classList.toggle("ok", s.segments > 0 && s.done === s.segments);
+    flag.textContent = s.unreadable ? "transcript unreadable" : s.segments ? `${s.done} / ${s.segments}` : "not started";
+    flag.classList.toggle("ok", !s.unreadable && s.segments > 0 && s.done === s.segments);
     return a;
   }));
 }
@@ -228,7 +233,11 @@ async function openSession() {
   showTapped = tracks.some((x) => x.emotions.some((e) => e[2] !== DEFAULT_EMOTION));
   laneH = EMO_H + (tracks.length <= 2 ? 120 : tracks.length <= 4 ? 92 : 72);
 
-  if (!tracks.length) banner("No audio was found in this session.");
+  const hidden = Object.entries(info.hidden || {});
+  if (hidden.length) {  // the server keeps these on every save; the page just cannot show a segment without its track
+    banner("No audio for " + hidden.map(([d, n]) => `${d} (${n} segment${n === 1 ? "" : "s"})`).join(", ") +
+      ": their transcript is kept as it is and comes back when the audio does.");
+  } else if (!tracks.length) banner("No audio was found in this session.");
   else if (info.timeline === "raw" && tracks.length > 1) {
     banner("These tracks are not aligned yet, so each one starts at its own zero. Run tools.align first: " +
       "a transcript made now stays on the unaligned tracks.");
@@ -1201,6 +1210,10 @@ function split(s) {
   const b = newSeg(s.device, +t.toFixed(3), s.end, s.emotion);
   for (const k of RATINGS) b[k] = s[k];   // both halves keep the ratings, like the emotion; change either one after
   b.flag = s.flag;
+  // pilot mode: the new half inherits the speech intervals of what it was cut from, not the whole span. The whole chain
+  // goes along (nearest first), so cutting a half again before the first cut is saved, or deleting the middle one, still
+  // leads back to a saved turn.
+  b.from = [s.id, ...[].concat(s.from || [])].slice(0, 8);
   s.reviewed = b.reviewed = false;  // the boundaries changed: both halves still have to be reviewed
   s.end = b.start;
   if (caret != null) {  // the text is cut at the cursor; the readings are drafted again for both halves
@@ -1362,7 +1375,7 @@ async function save() {
   dirty = false;
   let failed = false;
   try {
-    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, segments: segs }) });
+    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs }) });
     if (r.status === 409) {
       conflict = dirty = true;
       banner("This transcript was changed in another window. Reload this page to continue; what you changed here " +
@@ -1452,13 +1465,27 @@ const TAGS = [
   { id: "?", label: "(?)", title: "Unintelligible" },
 ];
 let task = null, tmr = { acc: 0, since: null }, tmrKey = "", tmrTick = 0, qaRun = 0, queueBtn = null;
+// The workspace id used to be the folder alone; it now includes annotator and role. A timer or unsent blocks kept
+// under the old id belong to the primary annotation: move them over once.
+function migrateTimer(legacy) {
+  if (!legacy || PILOT.role !== "primary") return;
+  const old = `an.pilot.${legacy}.${PILOT.annotator}`;
+  try {
+    for (const suffix of ["", ".pending"]) {
+      const v = localStorage.getItem(old + suffix);
+      if (v != null && localStorage.getItem(tmrKey + suffix) == null) localStorage.setItem(tmrKey + suffix, v);
+      if (v != null) localStorage.removeItem(old + suffix);
+    }
+  } catch { /* ignore */ }
+}
 let blocks = [], sending = false;  // stopped blocks not yet in timelog.csv; they live in localStorage until the server has them
 
 function pilotInit() {
   document.body.classList.add("pilot");
   list.classList.add("one");           // text line only: no yomigana, pitch or romaji
   $("pilotBar").hidden = false;
-  tmrKey = `an.pilot.${PILOT.workspace}.${PILOT.annotator}`;  // per workspace: another pilot folder on this port is not this timer
+  tmrKey = `an.pilot.${PILOT.workspace}.${PILOT.annotator}`;
+  migrateTimer(PILOT.legacy_workspace);  // per workspace: another pilot folder on this port is not this timer
   $("title").textContent += ` · ${PILOT.id} · ${PILOT.annotator}${PILOT.second ? " (second annotator)" : ""}`;
   const msg = [...(PILOT.warnings || [])];
   msg.push(`vad.json: ${PILOT.vad_flagged} of ${PILOT.vad_segments} segments flagged crosstalk_suspect. Saved as ${PILOT.final}.`);

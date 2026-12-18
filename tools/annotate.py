@@ -41,10 +41,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import threading
@@ -64,6 +64,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from scipy.ndimage import median_filter
 
+from tools import fsio
 from tools import pilot as pilot_mod
 from tools import reading
 from tools.common import CHIRP_DUR, load_session
@@ -112,7 +113,7 @@ def track_files(meta: dict, base: Path) -> dict[str, Path]:
 
 
 def speaker_name(meta: dict, key: str) -> str:
-    return meta["devices"][key].get("speaker_id") or key
+    return meta["devices"].get(key, {}).get("speaker_id") or key
 
 
 def emotion_ranges(sdir: Path, meta: dict, tl: str, base: Path, durations: dict[str, float]) -> dict[str, list]:
@@ -315,15 +316,30 @@ def playable(path: Path, base: Path) -> Path:
 
 
 # ---------------- transcript ----------------
+RECOVER_HINT = "To restore the newest backup, run: python -m tools.annotate --recover <session folder>"
+
+
+def parse_transcript(t: dict) -> dict:
+    """The {rev, digest, writer, segments} in a transcript.json document; ValueError/TypeError if its shape is wrong.
+    The one rule for 'can this file be opened', shared by the loader, the backups and --recover."""
+    raw = t.get("segments", [])
+    if not isinstance(raw, list) or not all(isinstance(g, dict) for g in raw):
+        raise ValueError("'segments' is not a list of segments")
+    segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) for g in raw]
+    return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
+
+
 def load_transcript(base: Path) -> dict:
+    """transcript.json as {rev, digest, segments}. No file: a new transcript (rev 0). A file that exists but cannot
+    be read raises fsio.Unreadable: it must never be taken for a new transcript and saved over."""
+    path = base / "transcript.json"
+    t = fsio.read_doc(path, RECOVER_HINT)
+    if t is None:
+        return {"rev": 0, "digest": "", "writer": "", "segments": []}
     try:
-        t = json.loads((base / "transcript.json").read_text())
-        segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)}
-                | _ratings(g)
-                for g in t.get("segments", [])]
-        return {"rev": int(t.get("rev", 0)), "segments": segs}
-    except (OSError, ValueError):
-        return {"rev": 0, "segments": []}
+        return parse_transcript(t)
+    except (TypeError, ValueError) as e:
+        raise fsio.Unreadable(fsio.describe(path, e, RECOVER_HINT))
 
 
 def _ratings(g: dict) -> dict:
@@ -340,22 +356,41 @@ def _rating(v) -> int | None:
 
 
 def _emotion_for(ranges: list, s: float, e: float) -> str:
-    """The emotion tapped during most of [s, e): what a segment starts with before anyone edits it."""
-    best, best_ov = DEFAULT_EMOTION, 0.0
+    """The emotion tapped for the longest TOTAL time within [s, e): what a segment starts with before anyone edits it.
+    Time is summed per emotion, so two 2 s stretches of one emotion outweigh a single 3 s stretch of another. A tie goes
+    to the emotion that was tapped first in the segment, then to the lower id. Mirrors tappedEmotion in annotate.js."""
+    total: dict[str, float] = {}
+    first: dict[str, float] = {}
     for a, b, emo in ranges:
         ov = min(e, b) - max(s, a)
-        if ov > best_ov:
-            best, best_ov = emo, ov
-    return best
+        if ov > 1e-9:
+            total[emo] = total.get(emo, 0.0) + ov
+            first[emo] = min(first.get(emo, float("inf")), max(s, a))
+    if not total:
+        return DEFAULT_EMOTION
+    return min(total, key=lambda k: (-round(total[k], 6), first[k], k))
 
 
-def _write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)  # never leaves a half-written transcript behind
+def _digest(segs: list[dict]) -> str:
+    return hashlib.sha1(json.dumps(segs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _table(segs: list[dict]) -> str:
+    lines = ["speaker\tdevice\tstart_s\tend_s\tdur_s\temotion\t" + "\t".join((*SCRIPTS, *RATINGS))]
+    for g in segs:
+        scripts = "\t".join(" ".join(g[k].split()) for k in SCRIPTS)  # tabs / newlines would break the table
+        affect = "\t".join(("1" if g[k] else "") if k in FLAGS else ("" if g[k] is None else str(g[k])) for k in RATINGS)
+        lines.append(f"{g['speaker']}\t{g['device']}\t{g['start']:.3f}\t{g['end']:.3f}\t"
+                     f"{g['end'] - g['start']:.3f}\t{g['emotion']}\t{scripts}\t{affect}")
+    return "\n".join(lines) + "\n"
 
 
 def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
+    """Write transcript.tsv, then transcript.json. The JSON's rev is the commit, so whatever fails the page's retry
+    (same rev) is accepted; and a retry of a save that did go through (response lost) is recognised by its digest.
+
+    Segments of a device with no audio on this timeline are not on the page (it cannot show them), so the page does
+    not send them: they are carried over from the stored transcript, never dropped."""
     tl, base = timeline(sdir, meta)
     files = track_files(meta, base)
     raw = body.get("segments")
@@ -363,39 +398,50 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
         raise HTTPException(400, "bad segments")
     durations = {k: sf.info(str(f)).duration for k, f in files.items()}
     emo = emotion_ranges(sdir, meta, tl, base, durations)
-    segs = []
-    for r in raw:
+
+    def norm(r: dict, check_device: bool) -> dict:
         try:
             s, e, dev = float(r["start"]), float(r["end"]), r["device"]
             scripts = {k: str(r.get(k) or "")[:MAX_TEXT] for k in SCRIPTS}
             scripts["pitch"] = re.sub(r"[^LHD_ ]", "", scripts["pitch"])
             emotion = re.sub(r"[^\w-]", "", str(r.get("emotion") or ""))[:32]  # an id, as in static/emotions.js
+            if not (0 <= s < e) or not isinstance(dev, str) or (check_device and dev not in meta["devices"]):
+                raise ValueError
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, "bad segment")
-        if dev not in files or not (0 <= s < e):
-            raise HTTPException(400, "bad segment")
-        segs.append({"id": str(r.get("id", ""))[:32], "device": dev, "speaker": speaker_name(meta, dev),
-                     "start": round(s, 3), "end": round(e, 3),
-                     "emotion": emotion or _emotion_for(emo.get(dev, []), s, e), **scripts,
-                     **_ratings(r)})
-    segs.sort(key=lambda g: (g["start"], g["device"]))
+        return {"id": str(r.get("id", ""))[:32], "device": dev, "speaker": speaker_name(meta, dev),
+                "start": round(s, 3), "end": round(e, 3),
+                "emotion": emotion or _emotion_for(emo.get(dev, []), s, e), **scripts, **_ratings(r)}
+
+    sent = [norm(r, True) for r in raw]
     with _save_lock:
-        rev = load_transcript(base)["rev"]
-        if body.get("rev") != rev:  # another window saved in between: don't overwrite its work
-            raise HTTPException(409, "transcript changed elsewhere")
+        try:
+            stored = load_transcript(base)
+        except fsio.Unreadable as e:
+            raise HTTPException(409, str(e))
+        sent_devs = {g["device"] for g in sent}
+        writer = str(body.get("writer") or "")[:32]
+        carried = [norm(g, False) for g in stored["segments"] if g["device"] not in files and g["device"] not in sent_devs]
+        segs = sorted(sent + carried, key=lambda g: (g["start"], g["device"]))
+        digest = _digest(segs)
+        rev = stored["rev"]
+        if body.get("rev") != rev:
+            if body.get("rev") == rev - 1 and stored["digest"] == digest:
+                _rewrite_table(base, segs)   # this very save, retried after its answer was lost: nothing to redo but the table
+                return rev
+            if not (body.get("rev") == rev - 1 and writer and stored["writer"] == writer):
+                raise HTTPException(409, "transcript changed elsewhere")  # another window saved in between: don't overwrite it
+            # else: the previous revision is this window's own (its answer was lost, and the page has been edited since)
         rev += 1
-        doc = {"version": 1, "session_id": meta.get("session_id", sdir.name), "timeline": tl, "rev": rev,
+        doc = {"version": 1, "session_id": meta.get("session_id", sdir.name), "timeline": tl, "rev": rev, "digest": digest, "writer": writer,
                "saved_at": datetime.now().isoformat(timespec="seconds"), "segments": segs}
-        _write(base / "transcript.json", json.dumps(doc, indent=1, ensure_ascii=False))
-        lines = ["speaker\tdevice\tstart_s\tend_s\tdur_s\temotion\t" + "\t".join((*SCRIPTS, *RATINGS))]
-        for g in segs:
-            scripts = "\t".join(" ".join(g[k].split()) for k in SCRIPTS)  # tabs / newlines would break the table
-            affect = "\t".join(("1" if g[k] else "") if k in FLAGS else ("" if g[k] is None else str(g[k]))
-                               for k in RATINGS)
-            lines.append(f"{g['speaker']}\t{g['device']}\t{g['start']:.3f}\t{g['end']:.3f}\t"
-                         f"{g['end'] - g['start']:.3f}\t{g['emotion']}\t{scripts}\t{affect}")
-        _write(base / "transcript.tsv", "\n".join(lines) + "\n")
+        _rewrite_table(base, segs)
+        fsio.write_atomic(base / "transcript.json", json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_transcript)
     return rev
+
+
+def _rewrite_table(base: Path, segs: list[dict]) -> None:
+    fsio.write_atomic(base / "transcript.tsv", _table(segs))
 
 
 # ---------------- HTTP ----------------
@@ -422,13 +468,16 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
             try:
                 meta = load_session(sdir)
                 tl, base = timeline(sdir, meta)
-                segs = load_transcript(base)["segments"]
+                try:
+                    segs, bad = load_transcript(base)["segments"], False
+                except fsio.Unreadable:
+                    segs, bad = [], True   # listed, flagged: it must not look like "not started"
                 dur = max((d["frames"] / d["sample_rate"] for d in meta["devices"].values()
                            if d.get("frames") and d.get("sample_rate")), default=None)
                 out.append({"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
                             "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
                             "tracks": list(track_files(meta, base)),
-                            "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip())})
+                            "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip())})
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # a broken session folder should not hide the others
         return sorted(out, key=lambda s: -s["started_at_ms"])
@@ -438,6 +487,10 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
         sdir, meta = find(sid)
         tl, base = timeline(sdir, meta)
         files = track_files(meta, base)
+        try:
+            transcript = {"rev": 0, "segments": []} if pilot else load_transcript(base)  # pilot mode has its own working file
+        except fsio.Unreadable as e:
+            raise HTTPException(409, str(e))
         infos = {k: sf.info(str(f)) for k, f in files.items()}
         emo = emotion_ranges(sdir, meta, tl, base, {k: i.duration for k, i in infos.items()})
         url = f"/api/annotate/s/{quote(sid)}"
@@ -452,9 +505,11 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
                "mix": f"{url}/audio/mix_mono" if tl == "aligned" and (base / "mix_mono.wav").is_file() else None,
                "marks": marks(sdir, meta, tl, base, next(iter(files), None)),
                "readings": reading.available(),  # can yomigana be drafted from the text?
-               "transcript": load_transcript(base)}
+               "transcript": transcript}
+        out["hidden"] = {k: n for k in sorted({g["device"] for g in transcript["segments"]} - set(files))
+                         if (n := sum(1 for g in transcript["segments"] if g["device"] == k))}  # kept, but not shown: no audio
         if pilot:  # the pilot's own working segments replace the page's transcript; no readings, no emotions
-            out |= pilot_mod.state(pilot, meta, lambda: secrets.token_hex(8)) | {"readings": False}
+            out |= pilot_mod.state(pilot, meta, files) | {"readings": False}
             miss = pilot_mod.missing_tracks(out["transcript"], files)
             if miss:  # the page drops segments it has no track for, and the next save would delete them
                 raise HTTPException(409, f"No audio for {miss} on this timeline: run `python -m tools.align` again.")
@@ -508,7 +563,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
     def save(sid: str, body: dict = Body(...)):
         sdir, meta = find(sid)
         if pilot:
-            return {"rev": pilot_mod.save(pilot, meta, body, overlap)}
+            return {"rev": pilot_mod.save(pilot, meta, body, overlap, track_files(meta, timeline(sdir, meta)[1]))}
         return {"rev": save_transcript(sdir, meta, body)}
 
     return r
@@ -530,6 +585,8 @@ def main() -> None:
                          "(default: ./recordings, else ../multitalker-recorder-annotator/recordings)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-open", action="store_true", help="don't open the browser")
+    ap.add_argument("--recover", action="store_true",
+                    help="restore the newest readable backup of an unreadable transcript.json (in pilot mode, work_<annotator>.json) and exit")
     g = ap.add_argument_group("pilot mode (segmentation review, transcription, qa; see tools/pilot.py)")
     g.add_argument("--pilot", type=Path, metavar="DIR", help="the pilot folder (holds timelog.csv and one folder per session)")
     g.add_argument("--pilot-id", metavar="Pn", help="this session's id in the pilot: its folder name and timelog id")
@@ -543,6 +600,19 @@ def main() -> None:
     rec = path.parent if is_session else path
     if not rec.is_dir():
         raise SystemExit(f"{args.path} not found.")
+
+    if args.recover:
+        if not is_session:
+            raise SystemExit("--recover needs a session folder.")
+        if args.pilot or args.pilot_id or args.annotator:
+            if not (args.pilot and args.pilot_id and args.annotator):
+                raise SystemExit("--recover in pilot mode needs --pilot, --pilot-id and --annotator.")
+            pilot_mod.validate_ids(args.pilot_id, args.annotator)
+            target = pilot_mod.Pilot(args.pilot.resolve(), args.pilot_id, args.annotator, args.second, path.name, path).work
+        else:
+            target = timeline(path, load_session(path))[1] / "transcript.json"
+        print(fsio.recover(target, pilot_mod.parse_work if (args.pilot or args.pilot_id or args.annotator) else parse_transcript))
+        return
 
     pilot = overlap = None
     if args.pilot or args.pilot_id or args.annotator:
@@ -559,7 +629,7 @@ def main() -> None:
                              "  vad.json:   python -m corpus vad session.json -o <that folder>/vad.json  (near-field files = aligned/<device>.wav)\n"
                              "  draft.json: the ASR first draft on the merged VAD turns, made before any edit (see tools/pilot.py).")
         overlap, validate = pilot_mod.import_corpus(args.corpus)
-        pilot = pilot_mod.Pilot(args.pilot.resolve(), args.pilot_id, args.annotator, args.second, path.name)
+        pilot = pilot_mod.Pilot(args.pilot.resolve(), args.pilot_id, args.annotator, args.second, path.name, path)
         pilot_mod.check_ready(pilot, meta, track_files(meta, timeline(path, meta)[1]))
 
     app = FastAPI()
@@ -576,7 +646,7 @@ def main() -> None:
 
     app.include_router(make_router(lambda: rec, pilot, overlap))
     if pilot:
-        app.include_router(pilot_mod.make_router(pilot, validate))
+        app.include_router(pilot_mod.make_router(pilot, validate, overlap))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     url = f"http://127.0.0.1:{args.port}/annotate" + (f"?s={quote(path.name)}" if is_session else "")
