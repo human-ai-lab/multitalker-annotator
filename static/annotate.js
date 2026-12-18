@@ -1210,7 +1210,10 @@ function split(s) {
   const b = newSeg(s.device, +t.toFixed(3), s.end, s.emotion);
   for (const k of RATINGS) b[k] = s[k];   // both halves keep the ratings, like the emotion; change either one after
   b.flag = s.flag;
-  b.from = s.id;   // pilot mode: the new half inherits the parent's speech intervals, not the whole span
+  // pilot mode: the new half inherits the speech intervals of what it was cut from, not the whole span. The whole chain
+  // goes along (nearest first), so cutting a half again before the first cut is saved, or deleting the middle one, still
+  // leads back to a saved turn.
+  b.from = [s.id, ...[].concat(s.from || [])].slice(0, 8);
   s.reviewed = b.reviewed = false;  // the boundaries changed: both halves still have to be reviewed
   s.end = b.start;
   if (caret != null) {  // the text is cut at the cursor; the readings are drafted again for both halves

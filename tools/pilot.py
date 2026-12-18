@@ -269,29 +269,83 @@ def initial_speech(meta: dict, vad: dict) -> dict[str, list]:
     return {d: _merge(iv) for d, iv in per.items()}
 
 
-def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[dict], parents: dict[str, str]) -> dict[str, list]:
+MAX_REMOVED = 500
+MAX_CHAIN = 8
+
+
+def _removed_entry(e) -> dict | None:
+    """A `removed` entry as stored in the work file, or None if it is not one (a hand-edited or damaged file)."""
+    try:
+        return {"device": str(e["device"]), "start": float(e["start"]), "end": float(e["end"]),
+                "speech": [[float(x), float(y)] for x, y in e["speech"]]}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _ancestor(g: dict, old: dict, removed: dict, parents: dict):
+    """Where a turn comes from: ("live", stored turn) | ("gone", removed entry) | None (added on the page).
+    The turn's own id first (an Undo brings back a deleted turn under its id), then the ids it was split from, nearest
+    first, also through turns that are only in this save."""
+    todo, seen = [g["id"]], set()
+    while todo and len(seen) < 64:
+        cid = todo.pop(0)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if cid in old:
+            return "live", old[cid]
+        if cid in removed:
+            return "gone", removed[cid]
+        up = parents.get(cid, [])
+        todo += [up] if isinstance(up, str) else list(up)
+    return None
+
+
+def reconcile_speech(prev_turns: list[dict], prev_speech: dict, new_turns: list[dict], parents: dict[str, list[str]],
+                     removed: dict | None = None) -> dict[str, list]:
     """The speech intervals after the annotator's edit of the turns.
 
-    A turn that existed before (or is a split-off half of one: `parents[new id] = old id`) keeps the speech it had
-    inside its new edges; what it gained at its edges, where no turn of that device was before, is speech (it was
-    dragged out over it); pauses inside it stay pauses. A turn with no ancestor (added on the page) is speech
-    throughout. Merging two turns keeps the stretch between them a pause."""
+    A turn that existed before (or is a split-off half of one: `parents[new id]` lists the ids it came from, nearest
+    first; or one that was deleted and has been brought back by Undo: `removed[id]`) keeps the speech it had inside
+    its new edges; what it gained at its edges, where no turn of that device was before, is speech (it was dragged
+    out over it); pauses inside it stay pauses. A turn with no ancestor (added on the page) is speech throughout.
+    Merging two turns keeps the stretch between them a pause."""
     old = {g["id"]: g for g in prev_turns}
+    removed = {k: e for k, v in (removed or {}).items() if (e := _removed_entry(v))}
     out: dict[str, list] = {}
     for d in {g["device"] for g in new_turns}:
         cover = _merge([[g["start"], g["end"]] for g in prev_turns if g["device"] == d])
         ps = prev_speech.get(d, [])
         parts: list = []
         for g in (g for g in new_turns if g["device"] == d):
-            anc = old.get(g["id"]) or old.get(parents.get(g["id"], ""))
+            found = _ancestor(g, old, removed, parents)
+            kind, anc = found if found else (None, None)
             if anc is not None and anc["device"] == d:
-                gained = [x for x in _subtract(g["start"], g["end"], cover)
+                known, speech = cover, ps
+                if kind == "gone":   # its own old ground is known ground (not shared with other turns: that would hand
+                    known = cover + [[anc["start"], anc["end"]]]    # this turn's pauses to a neighbour dragged over them)
+                    speech = anc["speech"]
+                gained = [x for x in _subtract(g["start"], g["end"], known)
                           if x[0] <= g["start"] + 1e-9 or x[1] >= g["end"] - 1e-9]   # ground the edge was dragged over
-                parts += _clip(ps, g["start"], g["end"]) + gained
+                parts += _clip(speech, g["start"], g["end"]) + gained
             else:
                 parts.append([g["start"], g["end"]])
         out[d] = [[round(a, 3), round(b, 3)] for a, b in _merge(parts)]
     return out
+
+
+def update_removed(prev_turns: list[dict], prev_speech: dict, new_turns: list[dict], removed: dict, keep: bool) -> dict:
+    """The deleted turns an Undo could still bring back, with the speech each had. Kept while it is the same page load
+    (`keep`): a new page load starts with an empty undo stack. An entry goes when its turn is back, and the oldest go
+    when there are too many. Work file only: never exported."""
+    now = {g["id"] for g in new_turns}
+    out = {k: v for k, v in (removed if keep else {}).items() if k not in now and _removed_entry(v)}
+    for g in prev_turns:
+        if g["id"] not in now:
+            out.pop(g["id"], None)
+            out[g["id"]] = {"device": g["device"], "start": g["start"], "end": g["end"],
+                            "speech": [[round(a, 3), round(b, 3)] for a, b in _clip(prev_speech.get(g["device"], []), g["start"], g["end"])]}
+    return dict(list(out.items())[-MAX_REMOVED:])
 
 
 def state(p: Pilot, meta: dict, have=None) -> dict:
@@ -495,8 +549,10 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             seg = {"id": re.sub(r"[^\w-]", "", str(r["id"]))[:32], "device": dev, "start": s, "end": e,
                    "text": str(r.get("text") or "")[:MAX_TEXT],
                    "flag": FLAG if r.get("flag") == FLAG else "", "reviewed": bool(r.get("reviewed"))}
-            if r.get("from"):
-                parents[seg["id"]] = re.sub(r"[^\w-]", "", str(r["from"]))[:32]
+            src = r.get("from")
+            if src:   # the ids this turn was split from, nearest first (an older page sends one id)
+                src = src if isinstance(src, list) else [src]
+                parents[seg["id"]] = [re.sub(r"[^\w-]", "", str(x))[:32] for x in src[:MAX_CHAIN]]
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, "bad segment")
         if dev not in meta["devices"] or not (0 <= s < e) or not seg["id"]:
@@ -524,7 +580,9 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             except ValueError as e:
                 raise HTTPException(409, str(e))
             prev_speech = initial_speech(meta, vad)
-        speech = reconcile_speech(prev_turns, prev_speech, segs, parents)
+        prev_removed = work["removed"] if work is not None else {}
+        speech = reconcile_speech(prev_turns, prev_speech, segs, parents, prev_removed)
+        removed = update_removed(prev_turns, prev_speech, segs, prev_removed, keep=work is not None and bool(writer) and work["writer"] == writer)
         digest = _digest(segs, speech)
         if body.get("rev") != rev:  # another window of the same annotator saved in between
             if work is not None and work["digest"] == digest and body.get("rev") == rev - 1:
@@ -536,7 +594,7 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
         rev += 1
         doc = {"version": 1, "annotator": p.annotator, "second": p.second, "session": p.session, "rev": rev, "digest": digest, "writer": writer,
                "fingerprints": fingerprints(p), "saved_at": datetime.now().isoformat(timespec="seconds"),
-               "segments": segs, "speech": speech}
+               "segments": segs, "speech": speech, "removed": removed}
         # The export is written before the work file, whose rev is the commit: whatever fails, the page's retry (same
         # rev) is accepted and the export is never behind the work file.
         _export(p, meta, vad, segs, overlap, speech, rev)

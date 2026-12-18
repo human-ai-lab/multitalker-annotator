@@ -61,7 +61,7 @@ def opened(sdir, pil):
 
 
 def page_save(sdir, pil, segs, rev, extra=None):
-    body = {"rev": rev, "segments": segs}
+    body = {"rev": rev, "segments": segs, **(extra or {})}
     return P.save(pil, meta_of(sdir), body, FakeOverlap, have_of(sdir))
 
 
@@ -534,3 +534,99 @@ def test_recover_cli_in_pilot_mode_uses_the_work_file_rules(tmp_path, monkeypatc
     monkeypatch.setattr("sys.argv", ["annotate", str(sdir), "--recover", "--pilot", str(tmp_path / "PILOT"), "--pilot-id", "P1", "--annotator", "r1"])
     annotate.main()
     assert "Restored work_r1.json" in capsys.readouterr().out
+
+
+# ---------------- speech survives Undo of a saved deletion, and splits of splits ----------------
+W = {"writer": "page1"}
+PAUSED = [seg("spk1", 1, 3), seg("spk1", 3.5, 6), seg("spk2", 3.1, 3.4)]   # spk1: one turn 1-6 with a pause 3-3.5; spk2 inside it
+
+
+def paused(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path, vad_segs=PAUSED)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    t1 = next(g for g in segs if g["device"] == "spk1")
+    return sdir, pil, segs, t1, page_save(sdir, pil, segs, 0, W)
+
+
+def test_undo_of_a_saved_deletion_restores_the_pause(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    rev = page_save(sdir, pil, [g for g in segs if g is not t1], rev, W)      # delete the turn; the 700 ms autosave runs
+    assert "spk1" not in P.load_work(pil)["speech"] or P.load_work(pil)["speech"]["spk1"] == []
+    rev = page_save(sdir, pil, segs, rev, W)                                   # Undo: the same turn, same id, comes back
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+    assert all(g["overlap"] is False for g in exported(pil)["segments"])       # spk2 is still inside the pause
+    assert "removed" not in exported(pil) and P.load_work(pil)["removed"] == {}
+
+
+def test_undo_two_saves_later_and_with_a_dragged_edge(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    others = [g for g in segs if g is not t1]
+    rev = page_save(sdir, pil, others, rev, W)
+    others[0]["text"] = "typed meanwhile"
+    rev = page_save(sdir, pil, others, rev, W)                                 # more saves while the turn is gone
+    back = dict(t1, start=0.5, end=8.0)                                        # Undo, then the edges are dragged out
+    rev = page_save(sdir, pil, others + [back], rev, W)
+    assert P.load_work(pil)["speech"]["spk1"] == [[0.5, 3], [3.5, 8]]          # pause kept; the dragged ground is speech
+
+
+def test_a_new_page_load_forgets_deleted_turns(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    rev = page_save(sdir, pil, [g for g in segs if g is not t1], rev, W)
+    assert t1["id"] in P.load_work(pil)["removed"]
+    rev = page_save(sdir, pil, [g for g in segs if g is not t1], rev, {"writer": "page2"})   # a reload: its undo stack is empty
+    assert P.load_work(pil)["removed"] == {}
+
+
+def test_removed_is_bounded_and_ignores_damaged_entries(tmp_path):
+    prev = [{"id": f"t{i}", "device": "d", "start": i, "end": i + 0.5} for i in range(P.MAX_REMOVED + 20)]
+    r = P.update_removed(prev, {"d": []}, [], {"junk": "not an entry", "old": {"device": "d", "start": 0, "end": 1, "speech": []}}, keep=True)
+    assert len(r) == P.MAX_REMOVED and "junk" not in r and f"t{len(prev) - 1}" in r
+    assert P.reconcile_speech([], {}, [{"id": "x", "device": "d", "start": 0, "end": 1}], {}, {"x": "damaged"})["d"] == [[0, 1]]
+
+
+def split_pieces(t1):
+    left = dict(t1, end=3.2)
+    mid = dict(t1, id="mid", start=3.2, end=3.3, **{"from": [t1["id"]]})
+    right = dict(t1, id="right", start=3.3, end=6.0, **{"from": ["mid", t1["id"]]})   # cut from the half that is not saved yet
+    return left, mid, right
+
+
+def test_a_split_of_an_unsaved_split_keeps_the_pause(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    left, mid, right = split_pieces(t1)
+    page_save(sdir, pil, [g for g in segs if g is not t1] + [left, mid, right], rev, W)     # two splits, one autosave
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+
+
+def test_a_split_whose_middle_half_is_gone_still_leads_back(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    left, mid, right = split_pieces(t1)
+    page_save(sdir, pil, [g for g in segs if g is not t1] + [left, right], rev, W)           # the middle half was deleted/merged away
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+
+
+def test_the_server_follows_a_chain_through_turns_in_the_same_save(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    left, mid, right = split_pieces(t1)
+    mid["from"], right["from"] = t1["id"], "mid"                                             # one id each, as an older page sends
+    page_save(sdir, pil, [g for g in segs if g is not t1] + [left, mid, right], rev, W)
+    assert P.load_work(pil)["speech"]["spk1"] == [[1, 3], [3.5, 6]]
+
+
+def test_two_splits_in_one_save_equal_two_saves(tmp_path):
+    a = paused(tmp_path / "a")
+    left, mid, right = split_pieces(a[3])
+    page_save(a[0], a[1], [g for g in a[2] if g is not a[3]] + [left, mid, right], a[4], W)
+    b = paused(tmp_path / "b")
+    left, mid, right = split_pieces(b[3])
+    r = page_save(b[0], b[1], [g for g in b[2] if g is not b[3]] + [left, dict(mid, end=6.0)], b[4], W)
+    page_save(b[0], b[1], [g for g in b[2] if g is not b[3]] + [left, mid, dict(right, **{"from": [b[3]["id"]]})], r, W)
+    assert P.load_work(a[1])["speech"] == P.load_work(b[1])["speech"]
+
+
+def test_a_legacy_work_file_without_removed_still_saves(tmp_path):
+    sdir, pil, segs, t1, rev = paused(tmp_path)
+    doc = json.loads(pil.work.read_text())
+    doc.pop("removed")
+    pil.work.write_text(json.dumps(doc))
+    assert page_save(sdir, pil, [g for g in segs if g is not t1], rev, W) == rev + 1

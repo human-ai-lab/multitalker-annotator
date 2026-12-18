@@ -276,7 +276,9 @@ text; the speech inside it has gaps. The work file keeps the corrected speech in
 lists them as a top-level `speech` array (`id`, `turn`, `speaker_id`, `start`, `end`). A turn's `overlap` and
 `overlap_with` come from those intervals, so a speaker talking entirely inside another speaker's pause gives **zero
 overlap**. Editing a turn's edges moves the speech with it: pulled in, the speech is clipped; pulled out over new ground,
-that ground is speech; a split half inherits its parent's gaps; a turn added on the page is speech throughout.
+that ground is speech; a split half inherits its parent's gaps (also a half cut from a half before the first cut was
+saved); a turn deleted and brought back with Undo gets its speech back, because the work file keeps the speech of recently
+deleted turns (`removed`, forgotten on the next page load, never exported); a turn added on the page is speech throughout.
 
 Known limits: `segments` in `final.json` are the turns, so `corpus validate` (which recomputes overlap from the turns'
 edges) reports `overlap_flag_mismatch` warnings on a turn whose pause holds another speaker's speech; QA on the page
