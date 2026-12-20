@@ -119,6 +119,22 @@ still the automatic draft.
 3. Type. **Enter** goes to the next segment and plays it, **Esc** pauses or replays the current one. The
    **Shortcuts** button lists the rest.
 
+**Text from a speech recognizer (optional).** Run `tools.asr_draft` on the session before Auto-segment (no `--pilot`; setup and engines
+are under "Pilot mode" below, `--engine haas` follows each speaker's voice):
+
+```bash
+../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --engine haas      # Haas runs in its own environment
+.venv/bin/python -m tools.asr_draft recordings/<session> --engine whisper               # whisper, sherox: after installing requirements-ai.txt
+```
+
+It transcribes the segments Auto-segment is going to make and writes `asr_draft.json` next to `transcript.json` (run it again to
+replace it). Auto-segment then fills in the text, with the yomigana and romaji drafted from it, wherever the segment's boundaries are exactly
+the ones it was made for: if you re-segmented in between, nothing stale is filled in. Each such segment shows **⚠ ASR text: check**, and
+the counter says `N ASR text to check` and does not count it as transcribed. Listen, correct the text, then press **R** (or click the
+badge) to mark it checked; a segment you split keeps the mark on both halves. The mark is saved with the transcript, not in the
+table. Several devices need the aligned timeline, and with strong crosstalk `tools.draft_rttm` should have made the segments, or the
+voiceprints of Haas's focus mode can be taken from the wrong stretches (the run says so).
+
 With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
 
 ### Emotions
@@ -318,7 +334,7 @@ against `speech` and does not show them, with either corpus version. `language` 
 tools/annotate.py     page backend and launcher (python -m tools.annotate)
 tools/reading.py      よみがな and romaji drafts
 tools/pilot.py        pilot mode (segmentation review, transcription, QA, timer)
-tools/asr_draft.py    ASR first draft for pilot mode (faster-whisper, sherox, or Haas with per-speaker focus)
+tools/asr_draft.py    ASR first draft for pilot mode and for the default page (faster-whisper, sherox, or Haas with per-speaker focus)
 tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
 tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
 tools/fsio.py         atomic writes, backups, unreadable-vs-new, --recover

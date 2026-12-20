@@ -75,6 +75,7 @@ STATIC = Path(__file__).parent.parent / "static"
 PEAK_HZ = 200          # waveform resolution sent to the page (min/max pairs per second, roughly)
 ROOM_MICS = ("center", "lav")
 MAX_SEGMENTS, MAX_TEXT = 20000, 5000
+ASR_DRAFT = "asr_draft.json"   # next to transcript.json: the first-draft text for the segments Auto-segment will make (tools.asr_draft)
 SCRIPTS = ("text", "kana", "pitch", "romaji")  # as written (kanji), yomigana, pitch per mora, romaji
 # Ratings of a segment, by dimension (the transcript.tsv columns, in this order). Scales are 1-9, None when not
 # rated; flags are True when marked. Affective: valence, arousal. Cognitive: engagement, cognitive_load,
@@ -265,7 +266,25 @@ def draft(sdir: Path, meta: dict, tl: str, base: Path, devices: list[str]) -> di
             for s, e in silence_segments(files[dev], chirp_times(sdir, meta, tl, dev)):
                 rows.append({"device": dev, "start": s, "end": e})
     rows.sort(key=lambda r: (r["start"], r["device"]))
-    return {"source": source, "segments": rows}
+    texts = asr_texts(base)
+    n = 0
+    for r in rows:
+        t = texts.get((r["device"], round(r["start"], 3), round(r["end"], 3)))
+        if t:       # exact boundaries only: if the segmentation changed since tools.asr_draft ran, no stale text is attached
+            r["text"], r["asr"] = t, True
+            n += 1
+    return {"source": source, "segments": rows, "asr": n}
+
+
+def asr_texts(base: Path) -> dict[tuple[str, float, float], str]:
+    """(device, start, end) -> text from asr_draft.json (written by tools.asr_draft). Empty when there is no such file, or it
+    is not readable: Auto-segment must work without it."""
+    try:
+        doc = json.loads((base / ASR_DRAFT).read_text(encoding="utf-8"))
+        return {(g["device"], round(float(g["start"]), 3), round(float(g["end"]), 3)): g["text"].strip()
+                for g in doc["segments"] if isinstance(g["text"], str) and g["text"].strip()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
 
 
 # ---------------- face video ----------------
@@ -325,7 +344,7 @@ def parse_transcript(t: dict) -> dict:
     raw = t.get("segments", [])
     if not isinstance(raw, list) or not all(isinstance(g, dict) for g in raw):
         raise ValueError("'segments' is not a list of segments")
-    segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) for g in raw]
+    segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) | _asr_flag(g) for g in raw]
     return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
 
 
@@ -340,6 +359,12 @@ def load_transcript(base: Path) -> dict:
         return parse_transcript(t)
     except (TypeError, ValueError) as e:
         raise fsio.Unreadable(fsio.describe(path, e, RECOVER_HINT))
+
+
+def _asr_flag(g: dict) -> dict:
+    """{"asr": True} on a segment whose text came from tools.asr_draft and has not been checked yet; nothing otherwise
+    (so a transcript without ASR text is byte-for-byte what it always was)."""
+    return {"asr": True} if g.get("asr") is True and str(g.get("text") or "").strip() else {}
 
 
 def _ratings(g: dict) -> dict:
@@ -411,7 +436,7 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
             raise HTTPException(400, "bad segment")
         return {"id": str(r.get("id", ""))[:32], "device": dev, "speaker": speaker_name(meta, dev),
                 "start": round(s, 3), "end": round(e, 3),
-                "emotion": emotion or _emotion_for(emo.get(dev, []), s, e), **scripts, **_ratings(r)}
+                "emotion": emotion or _emotion_for(emo.get(dev, []), s, e), **scripts, **_ratings(r), **_asr_flag({**r, "text": scripts["text"]})}
 
     sent = [norm(r, True) for r in raw]
     with _save_lock:

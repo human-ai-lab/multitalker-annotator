@@ -1,6 +1,11 @@
-"""ASR first draft for pilot mode: writes PILOT/<id>/draft.json so annotators correct text instead of typing it.
+"""ASR first draft, so annotators correct text instead of typing it.
 
-    .venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 [--engine whisper|sherox|haas] [--model large-v3] [--language ja]
+Pilot mode (--pilot PILOT --pilot-id P1) writes PILOT/<id>/draft.json, once. Default mode (no --pilot) writes asr_draft.json next to
+transcript.json for the segments the page's Auto-segment will make (utterances.tsv, else draft.rttm, else pauses); the page fills in
+that text where the boundaries are the same, and marks it as not checked until the annotator confirms it. Run again to replace it.
+Everything below is pilot mode; default mode needs only the session folder (aligned first when it has several devices).
+
+    .venv/bin/python -m tools.asr_draft recordings/<session> [--pilot PILOT --pilot-id P1] [--engine whisper|sherox|haas] [--model large-v3] [--language ja]
 
 Needs (run these first): `python -m tools.align` (aligned/<device>.wav) and `python -m corpus vad ... -o PILOT/P1/vad.json`.
 Each speaker's turns (their VAD segments joined across gaps up to 1 s, the protocol's rule) are cut from that speaker's
@@ -235,11 +240,66 @@ def make_transcriber(a, enroll=None):
     return run, {"engine": "faster-whisper", "model": a.model, "language": a.language or "auto", "beam_size": a.beam}
 
 
+def cut_and_transcribe(a, transcribe, x: np.ndarray, spk: str, start: float, end: float) -> tuple[str, str | None]:
+    """(text, dropped): the text of one turn cut from its speaker's track with PAD_S of context, and the text a filter blanked."""
+    lo, hi = max(0, int((start - PAD_S) * SR)), min(len(x), int((end + PAD_S) * SR))
+    text = transcribe(x[lo:hi], spk) if hi - lo > SR * 0.1 else ""
+    # Haas wrote nothing for silence, noise or crosstalk-only clips (synthetic audio), so only the rate rule applies to it
+    if hallucinated(text, end - start, outros=a.engine != "haas"):
+        return "", text
+    return text, None
+
+
+def session_main(a) -> None:
+    """Default mode (no --pilot): text for the segments that Auto-segment on the page will make, written to asr_draft.json next to
+    transcript.json. The page attaches it where the boundaries are the same and marks it 'ASR, not checked yet'."""
+    from tools import annotate          # fastapi etc.: only this mode needs the page's own draft
+    meta = load_session(a.session)
+    tl, base = annotate.timeline(a.session, meta)
+    files = annotate.track_files(meta, base)
+    if not files:
+        sys.exit(f"No audio tracks in {a.session} (or in its aligned/ folder).")
+    if tl == "raw" and len(files) > 1:
+        sys.exit(f"{a.session} has {len(files)} tracks and is not aligned: run `python -m tools.align {a.session}` first, "
+                 "or the segments of different tracks would not be on one clock.")
+    drafted = annotate.draft(a.session, meta, tl, base, list(files))
+    rows = drafted["segments"]
+    if not rows:
+        sys.exit("No speech was found to draft text for.")
+    if drafted["source"] == "silence" and len({r["device"] for r in rows} - set(annotate.ROOM_MICS)) > 1:
+        print("Note: these segments come from pauses in each track, so crosstalk can make the same speech appear on both. Focus mode picks each\n"
+              "speaker's voiceprint from where only they have a segment: with strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances`\n"
+              "(recorder repo) first, which reject crosstalk, and then run this again.")
+    tracks = {dev: load_16k(files[dev]) for dev in sorted({r["device"] for r in rows})}
+    enroll = {}
+    if a.engine == "haas" and not a.no_focus:
+        # a room mic hears everyone: its segments are not "somebody else talking" and must not shrink the speakers' solo speech
+        segs = [{"speaker_id": r["device"], "start": r["start"], "end": r["end"]} for r in rows if r["device"] not in annotate.ROOM_MICS]
+        enroll = {dev: enrollment_clip(x, solo_regions(segs, dev)) for dev, x in tracks.items() if dev not in annotate.ROOM_MICS}
+    transcribe, asr_info = make_transcriber(a, enroll)
+    out_rows = []
+    for i, r in enumerate(rows, 1):
+        text, dropped = cut_and_transcribe(a, transcribe, tracks[r["device"]], r["device"], r["start"], r["end"])
+        out_rows.append({"device": r["device"], "start": r["start"], "end": r["end"], "text": text} | ({"asr_dropped": dropped} if dropped else {}))
+        print(f"[{i}/{len(rows)}] {r['device']} {r['start']:.1f}-{r['end']:.1f}: {text or ('[dropped: ' + dropped + ']' if dropped else '')}")
+    unfocused = [k for k, v in (asr_info.get("focus_by_speaker") or {}).items() if not v]
+    if unfocused:
+        print(f"Without focus (their segments may hold the other person's voice, check them closely): {', '.join(unfocused)}.")
+    out = base / annotate.ASR_DRAFT
+    replaced = out.exists()
+    doc = {"asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"),
+           "source": {"segments_from": drafted["source"], "timeline": tl, "recorder_session": meta.get("session_id")}, "segments": out_rows}
+    annotate.fsio.write_atomic(out, json.dumps(doc, ensure_ascii=False, indent=1))
+    print(f"{'Replaced' if replaced else 'Wrote'} {out}: {len(out_rows)} segments ({sum(not g['text'] for g in out_rows)} with no text). "
+          f"Open the page and press Auto-segment: it fills in this text, marked as not checked yet.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("session", type=Path, help="recording folder (session.json + aligned/)")
-    ap.add_argument("--pilot", type=Path, required=True)
-    ap.add_argument("--pilot-id", required=True)
+    ap.add_argument("--pilot", type=Path, default=None, help="the pilot folder: writes PILOT/<id>/draft.json. Without --pilot and --pilot-id: "
+                    "text for the default page's Auto-segment, written to asr_draft.json next to transcript.json")
+    ap.add_argument("--pilot-id", default=None)
     ap.add_argument("--engine", choices=["whisper", "sherox", "haas"], default="whisper",
                     help="whisper = faster-whisper (any language, GPU); sherox = sherox's NeMo Parakeet CTC Japanese via sherpa-onnx (ja only, CPU); "
                          "haas = Haas-ja with focus mode on each speaker (ja only, GPU or CPU, needs haas-asr)")
@@ -259,9 +319,15 @@ def main() -> None:
     a = ap.parse_args()
     if a.model is None:
         a.model = HAAS_MODEL if a.engine == "haas" else "large-v3"
+    if (a.pilot is None) != (a.pilot_id is None):
+        ap.error("--pilot and --pilot-id go together: give both (pilot mode) or neither (default mode).")
     if a.engine != "haas" and (a.no_focus or a.haas_mode != "verbatim"):
         sys.exit(f"--no-focus and --haas-mode only apply to --engine haas, not --engine {a.engine}: the draft is written once, so they are not ignored quietly.")
 
+    if a.pilot is None:
+        if a.engine == "haas":
+            haas_preflight(a)
+        return session_main(a)
     if a.pilot_id in ("", ".", "..") or Path(a.pilot_id).name != a.pilot_id or "\\" in a.pilot_id:
         sys.exit(f"--pilot-id must be one folder name inside {a.pilot}, not {a.pilot_id!r}.")
     if a.engine == "haas":
@@ -303,14 +369,11 @@ def main() -> None:
 
     segs = []
     for i, t in enumerate(sorted(turns, key=lambda t: (t["start"], t["speaker_id"])), 1):
-        x = tracks[t["speaker_id"]]
-        lo, hi = max(0, int((t["start"] - PAD_S) * SR)), min(len(x), int((t["end"] + PAD_S) * SR))
-        text = transcribe(x[lo:hi], t["speaker_id"]) if hi - lo > SR * 0.1 else ""
+        text, dropped = cut_and_transcribe(a, transcribe, tracks[t["speaker_id"]], t["speaker_id"], t["start"], t["end"])
         seg = {"speaker_id": t["speaker_id"], "start": t["start"], "end": t["end"], "text": text}
-        # Haas wrote nothing for silence, noise or crosstalk-only clips (synthetic audio), so only the rate rule applies to it
-        if hallucinated(text, t["end"] - t["start"], outros=a.engine != "haas"):
-            seg["text"], seg["asr_dropped"] = "", text
-            text = f"[dropped: {text}]"
+        if dropped:
+            seg["asr_dropped"] = dropped
+            text = f"[dropped: {dropped}]"
         segs.append(seg)
         print(f"[{i}/{len(turns)}] {t['speaker_id']} {t['start']:.1f}-{t['end']:.1f}{' (flagged)' if t['flag'] else ''}: {text}")
 
