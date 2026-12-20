@@ -119,6 +119,22 @@ still the automatic draft.
 3. Type. **Enter** goes to the next segment and plays it, **Esc** pauses or replays the current one. The
    **Shortcuts** button lists the rest.
 
+**Text from a speech recognizer (optional).** Run `tools.asr_draft` on the session before Auto-segment (no `--pilot`; setup and engines
+are under "Pilot mode" below, `--engine haas` follows each speaker's voice):
+
+```bash
+../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --engine haas      # Haas runs in its own environment
+.venv/bin/python -m tools.asr_draft recordings/<session> --engine whisper               # whisper, sherox: after installing requirements-ai.txt
+```
+
+It transcribes the segments Auto-segment is going to make and writes `asr_draft.json` next to `transcript.json` (run it again to
+replace it). Auto-segment then fills in the text, with the yomigana and romaji drafted from it, wherever the segment's boundaries are exactly
+the ones it was made for: if you re-segmented in between, nothing stale is filled in. Each such segment shows **⚠ ASR text: check**, and
+the counter says `N ASR text to check` and does not count it as transcribed. Listen, correct the text, then press **R** (or click the
+badge) to mark it checked; a segment you split keeps the mark on both halves. The mark is saved with the transcript, not in the
+table. The session list does not count such a segment as done either. A session needs to be aligned **before** you run `tools.asr_draft`: the text belongs to the timeline it was made on, so after `tools.align` (or running it again) the page does not use the old file and says so (run `tools.asr_draft` again); a file that cannot be read is reported the same way instead of being skipped silently. Several devices need the aligned timeline, and with strong crosstalk `tools.draft_rttm` should have made the segments, or the
+voiceprints of Haas's focus mode can be taken from the wrong stretches (the run says so).
+
 With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
 
 ### Emotions
@@ -228,6 +244,8 @@ python -m corpus vad session.json -o PILOT/P1/vad.json        # segments + cross
 .venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --model large-v3 --language ja
 # or, Japanese only, no GPU, ~15x faster: the sherox toolkit's (github.com/bagustris/sherox, expected at ../sherox) NeMo Parakeet CTC (sherpa-onnx is in requirements-ai.txt):
 .venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine sherox
+# or Haas-ja (Japanese only, GPU or CPU), which follows each speaker's voice so the other person's voice in their mic stays out of the draft (see "Haas first draft" below):
+../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
 .venv/bin/python -m tools.annotate recordings/<session> --pilot PILOT --pilot-id P1 --annotator r1
 .venv/bin/python -m tools.annotate recordings/<session> --pilot PILOT --pilot-id P2 --annotator r2 --second
 python -m corpus pilot-report PILOT --speakers 30             # (HAI001 repo)
@@ -263,6 +281,30 @@ annotator, or the other role, wrote: r2 without `--second` cannot overwrite r1's
 r1's primary work; and the independent second annotation must be by a different annotator than the primary. The timer
 state in the browser is kept per annotator and role.
 
+**Haas first draft (`--engine haas`).** [Haas-ja-v1.5](https://github.com/third-intelligence/Haas-ASR) is a Japanese-only
+model with a focus mode: given a short clip of one person alone, it follows that voice in noisy or overlapping speech. Each
+iPad's close-talk mic also hears the other person, and a plain model writes that down as if the wearer said it. Here each speaker's
+voiceprint is made from up to 30 s of the stretches of `vad.json` where nobody else is speaking (0.3 s margin around the other speaker's segments; a segment flagged
+`crosstalk_suspect` is the other voice reaching that mic, so it is not enrollment for its own track and does not block the other speaker), cut from that speaker's own aligned track, and every turn of that speaker is transcribed with it. The annotator then checks
+the draft instead of typing it. A speaker with less than 3 s of such speech is transcribed without focus, with a warning
+(`--no-focus` turns focus off for everyone). On synthetic two-voice speech where the other voice reached the mic at the same level (0 dB), the plain model wrote the other person's sentence for the wearer's turn, and focus wrote the wearer's own words; on clean speech the two are identical. A turn made only of the other person's voice (the VAD firing on crosstalk, usually flagged `crosstalk_suspect`) came out empty with focus even at 0 dB, while the plain model wrote the other person's sentences. All of this was measured on synthetic text-to-speech audio; real iPad recordings are not measured yet, and Haas itself does not promise that other voices are fully excluded, so still delete turns that are not the wearer's.
+
+- **Setup.** Haas pins torch and NeMo, so it gets its own environment from its lock file; a plain `pip install` of it picks a newer torch
+  that NeMo cannot import. About 8.5 GB: 7 GB for the environment, 1.2 GB for the model.
+  ```bash
+  git clone https://github.com/third-intelligence/Haas-ASR ../Haas-ASR && (cd ../Haas-ASR && uv sync)
+  uv pip install -p ../Haas-ASR/.venv -r requirements.txt soxr
+  ../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
+  ```
+  That line only adds packages (fastapi, uvicorn, fugashi and the like); with haas-asr 1.5.0 it changed no version that `uv sync` had installed. `uv sync` in `../Haas-ASR` removes them again, so run the second line again after any `uv sync`.
+- **Style.** `--haas-mode verbatim` (default) keeps fillers and restarts, so the annotator can wrap them in `(F …)`; `intended` drops them.
+  Haas gets only the filter's speaking-rate rule (Japanese faster than 14 characters per second is blanked and kept under `asr_dropped`), not the video-outro phrase rules, which are about Whisper (`filter: v2-rate` in `draft.json`): on silence, noise and crosstalk-only clips it wrote nothing, but only synthetic audio was tried.
+- **Long turns.** A turn over 30 s is cut at its quietest points by Haas itself, and every piece gets the voiceprint.
+- **Recorded in `draft.json`:** model, `haas_asr` version, mode, whether focus was used and for which speaker (`focus_by_speaker`), whether the fast engine was, and seconds of enrollment per speaker. The run also prints the speakers it had no focus for.
+- `--no-focus` and `--haas-mode` are refused with the other engines, since the draft is written once.
+- **Not Haas-ja-v1.0.** It cannot follow a speaker or write in a style; `--no-focus` still works with it.
+- Speed (RTX 5090, GPU only; CPU not measured): 40 turns, 6 min of audio took 38 s including loading the model. The very first run also downloads the 1.2 GB model.
+
 **Checks on startup and on every open** (a bad setup stops at the command line, or the page says why):
 the recording is the one `vad.json` was made for (`metadata.recorder_session`); the recording is aligned
 (`aligned/alignment.json`, even with one device); every speaker in `vad.json` has a device and aligned audio; `draft.json`
@@ -292,7 +334,7 @@ against `speech` and does not show them, with either corpus version. `language` 
 tools/annotate.py     page backend and launcher (python -m tools.annotate)
 tools/reading.py      よみがな and romaji drafts
 tools/pilot.py        pilot mode (segmentation review, transcription, QA, timer)
-tools/asr_draft.py    ASR first draft for pilot mode
+tools/asr_draft.py    ASR first draft for pilot mode and for the default page (faster-whisper, sherox, or Haas with per-speaker focus)
 tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
 tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
 tools/fsio.py         atomic writes, backups, unreadable-vs-new, --recover

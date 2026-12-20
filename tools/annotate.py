@@ -67,14 +67,14 @@ from scipy.ndimage import median_filter
 from tools import fsio
 from tools import pilot as pilot_mod
 from tools import reading
-from tools.common import CHIRP_DUR, load_session
+from tools.common import CHIRP_DUR, ROOM_MICS, load_session
 from tools.draft_rttm import frame_energy_db, segments
 from tools.utterances import UNLABELED, read_rttm
 
 STATIC = Path(__file__).parent.parent / "static"
 PEAK_HZ = 200          # waveform resolution sent to the page (min/max pairs per second, roughly)
-ROOM_MICS = ("center", "lav")
 MAX_SEGMENTS, MAX_TEXT = 20000, 5000
+ASR_DRAFT = "asr_draft.json"   # next to transcript.json: the first-draft text for the segments Auto-segment will make (tools.asr_draft)
 SCRIPTS = ("text", "kana", "pitch", "romaji")  # as written (kanji), yomigana, pitch per mora, romaji
 # Ratings of a segment, by dimension (the transcript.tsv columns, in this order). Scales are 1-9, None when not
 # rated; flags are True when marked. Affective: valence, arousal. Cognitive: engagement, cognitive_load,
@@ -265,7 +265,36 @@ def draft(sdir: Path, meta: dict, tl: str, base: Path, devices: list[str]) -> di
             for s, e in silence_segments(files[dev], chirp_times(sdir, meta, tl, dev)):
                 rows.append({"device": dev, "start": s, "end": e})
     rows.sort(key=lambda r: (r["start"], r["device"]))
-    return {"source": source, "segments": rows}
+    texts, warning = asr_texts(base)
+    if warning is None and tl == "aligned" and not (base / ASR_DRAFT).exists() and (sdir / ASR_DRAFT).is_file():
+        warning = (f"{ASR_DRAFT} in the session folder was made before the session was aligned, on another timeline, so its text is not used. "
+                   "Run `python -m tools.asr_draft` again.")
+    n = 0
+    for r in rows:
+        t = texts.get((r["device"], round(r["start"], 3), round(r["end"], 3)))
+        if t:       # exact boundaries only: if the segmentation changed since tools.asr_draft ran, no stale text is attached
+            r["text"], r["asr"] = t, True
+            n += 1
+    return {"source": source, "segments": rows, "asr": n} | ({"asr_warning": warning} if warning else {})
+
+
+def asr_texts(base: Path) -> tuple[dict[tuple[str, float, float], str], str | None]:
+    """((device, start, end) -> text from asr_draft.json (written by tools.asr_draft), a warning for the page or None).
+    Auto-segment must work without the file, so a damaged or out-of-date one gives no text, never an error; but the
+    page is told, because "no text" would otherwise read as "the recognizer heard nothing". No file: no warning."""
+    path = base / ASR_DRAFT
+    if not path.exists():
+        return {}, None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        texts = {(g["device"], round(float(g["start"]), 3), round(float(g["end"]), 3)): g["text"].strip()
+                 for g in doc["segments"] if isinstance(g["text"], str) and g["text"].strip()}
+        made_for = (doc.get("source") or {}).get("alignment_sha1")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return {}, f"{ASR_DRAFT} could not be read, so no ASR text was attached. Run `python -m tools.asr_draft` again."
+    if made_for and made_for != pilot_mod.sha1_file(base / "alignment.json"):   # the tracks were aligned again after the text was made
+        return {}, f"{ASR_DRAFT} was made for an earlier alignment of this session, so its text is not used. Run `python -m tools.asr_draft` again."
+    return texts, None
 
 
 # ---------------- face video ----------------
@@ -325,7 +354,7 @@ def parse_transcript(t: dict) -> dict:
     raw = t.get("segments", [])
     if not isinstance(raw, list) or not all(isinstance(g, dict) for g in raw):
         raise ValueError("'segments' is not a list of segments")
-    segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) for g in raw]
+    segs = [{k: g.get(k, "") for k in ("id", "device", "start", "end", "emotion", *SCRIPTS)} | _ratings(g) | _asr_flag(g) for g in raw]
     return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
 
 
@@ -340,6 +369,12 @@ def load_transcript(base: Path) -> dict:
         return parse_transcript(t)
     except (TypeError, ValueError) as e:
         raise fsio.Unreadable(fsio.describe(path, e, RECOVER_HINT))
+
+
+def _asr_flag(g: dict) -> dict:
+    """{"asr": True} on a segment whose text came from tools.asr_draft and has not been checked yet; nothing otherwise
+    (so a transcript without ASR text is byte-for-byte what it always was)."""
+    return {"asr": True} if g.get("asr") is True and str(g.get("text") or "").strip() else {}
 
 
 def _ratings(g: dict) -> dict:
@@ -411,7 +446,7 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
             raise HTTPException(400, "bad segment")
         return {"id": str(r.get("id", ""))[:32], "device": dev, "speaker": speaker_name(meta, dev),
                 "start": round(s, 3), "end": round(e, 3),
-                "emotion": emotion or _emotion_for(emo.get(dev, []), s, e), **scripts, **_ratings(r)}
+                "emotion": emotion or _emotion_for(emo.get(dev, []), s, e), **scripts, **_ratings(r), **_asr_flag({**r, "text": scripts["text"]})}
 
     sent = [norm(r, True) for r in raw]
     with _save_lock:
@@ -477,7 +512,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
                 out.append({"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
                             "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
                             "tracks": list(track_files(meta, base)),
-                            "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip())})
+                            "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip() and not g.get("asr"))})  # drafted text nobody checked is not done
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # a broken session folder should not hide the others
         return sorted(out, key=lambda s: -s["started_at_ms"])

@@ -1,4 +1,5 @@
 # Optional extras: the ASR first draft for pilot mode (tools/asr_draft.py). Not needed to transcribe.
+# (--engine haas is not here: it needs its own environment, see "Haas first draft" in the README.)
 -r requirements.txt
 soxr>=0.3             # resamples the turns to the ASR engine's rate
 faster-whisper>=1.0   # tools/asr_draft.py --engine whisper

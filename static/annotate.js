@@ -101,7 +101,7 @@ const newId = () => crypto.getRandomValues  // 16 hex digits: ids must stay uniq
 const segById = (id) => segs.find((s) => s.id === id);
 const trackOf = (dev) => tracks.find((x) => x.device === dev);
 const newSeg = (device, start, end, emotion = tappedEmotion(device, start, end)) =>
-  ({ id: newId(), device, start, end, emotion, text: "", kana: "", pitch: "", romaji: "", flag: "", reviewed: false,
+  ({ id: newId(), device, start, end, emotion, text: "", kana: "", pitch: "", romaji: "", flag: "", reviewed: false, asr: false,
      ...noRatings() });
 // ---- ratings of a segment, in three dimensions (the side panel; transcript.tsv columns in tools/annotate.py) ----
 // Affective: valence and arousal, set together on the Affect Grid. Cognitive and social: 1-9 scales and yes/no flags.
@@ -223,7 +223,7 @@ async function openSession() {
     id: s.id || newId(), device: s.device, start: +s.start, end: +s.end,
     emotion: s.emotion || tappedEmotion(s.device, +s.start, +s.end),  // transcripts from before emotions were editable
     text: s.text || "", kana: s.kana || "", pitch: s.pitch || "", romaji: s.romaji || "",
-    flag: s.flag || "", reviewed: !!s.reviewed,
+    flag: s.flag || "", reviewed: !!s.reviewed, asr: !!s.asr,
     ...readRatings(s) }));
   PILOT = info.pilot || null;
   sortSegs();
@@ -919,10 +919,26 @@ function showEmotion(row, s) {
 function showFlag(row, s) {
   const b = row?.querySelector(".an-flag");
   if (!b) return;
-  b.hidden = !PILOT || !s.flag;
+  if (!PILOT) {  // the default page: text drafted by tools.asr_draft, not checked yet
+    b.hidden = !s.asr;
+    b.textContent = "⚠ ASR text: check";
+    b.classList.remove("done");
+    b.title = "This text was written by the speech recognizer. Listen, correct it, then mark it checked (R).";
+    return;
+  }
+  b.hidden = !s.flag;
   b.textContent = s.reviewed ? "✓ reviewed" : "⚠ check: crosstalk";
   b.classList.toggle("done", !!s.reviewed);
   b.title = s.reviewed ? "Reviewed. Click to put it back in the queue." : "VAD flagged crosstalk here. Fix the edges, delete or add speech, then mark it reviewed (R).";
+}
+
+function setAsrChecked(s) {  // the default page: the annotator has listened to the drafted text and corrected it where needed
+  if (PILOT || !s || !s.asr) return;
+  pushUndo();
+  s.asr = false;
+  showFlag(rowOf(s.id), s);
+  progress();
+  markDirty();
 }
 
 function setReviewed(s, on = true) {
@@ -1083,9 +1099,10 @@ function renderList() {
 }
 
 function progress() {
-  const done = segs.filter((s) => s.text.trim()).length;
+  const asrLeft = PILOT ? 0 : segs.filter((s) => s.asr && s.text.trim()).length;   // drafted text nobody has checked is not "transcribed" yet
+  const done = segs.filter((s) => s.text.trim()).length - asrLeft;
   const left = PILOT ? segs.filter(needsReview).length : 0;
-  $("progress").textContent = segs.length ? `${done} / ${segs.length} transcribed` + (PILOT ? ` · ${left} flagged to review` : "") : "";
+  $("progress").textContent = segs.length ? `${done} / ${segs.length} transcribed` + (PILOT ? ` · ${left} flagged to review` : asrLeft ? ` · ${asrLeft} ASR text to check` : "") : "";
   if (PILOT) pilotRefresh();
 }
 
@@ -1220,6 +1237,10 @@ function split(s) {
     s.text = whole.slice(0, caret).trimEnd();
     b.text = whole.slice(caret).trimStart();
   }
+  // drafted text cut in two: each half that still holds some of it is unchecked; a half with no text has nothing to check
+  const unchecked = s.asr;
+  s.asr = unchecked && !!s.text.trim();
+  b.asr = unchecked && !!b.text.trim();
   segs.push(b);
   changed();
   if (caret != null) {
@@ -1241,6 +1262,7 @@ function merge(s) {
   s.romaji = join(s.romaji, next.romaji, " ");
   s.reviewed = (!s.flag || s.reviewed) && (!next.flag || next.reviewed);  // reviewed only if every flagged part was (judged before the flags merge)
   s.flag = s.flag || next.flag;
+  s.asr = s.asr || next.asr;
   segs = segs.filter((x) => x !== next);
   changed();
   select(s.id);
@@ -1268,10 +1290,18 @@ async function autoSegment() {
     if (!r.segments.length) return toast("No speech was found. Drag on a waveform to mark segments by hand.", "err");
     pushUndo();
     if (replace) segs = [];
-    for (const g of r.segments) segs.push(newSeg(g.device, g.start, g.end, g.emotion || undefined));
+    const drafted = [];
+    for (const g of r.segments) {
+      const s = newSeg(g.device, g.start, g.end, g.emotion || undefined);
+      if (g.text) { s.text = g.text; s.asr = true; drafted.push(s.id); }
+      segs.push(s);
+    }
     changed();
-    toast(`${r.segments.length} segments drafted from ${r.source === "silence" ? "the pauses in the audio" : r.source}. ` +
+    if (r.asr_warning) toast(r.asr_warning, "err", 12000);   // the ASR file was there but could not be used: not the same as "the recognizer heard nothing"
+    toast(`${r.segments.length} segments drafted from ${r.source === "silence" ? "the pauses in the audio" : r.source}` +
+      (drafted.length ? `, ${drafted.length} with text from the speech recognizer: listen and correct it, then press R to mark it checked. ` : ". ") +
       "Check the edges as you go.");
+    (async () => { for (const id of drafted) await draftReading(id, "text", ""); })();   // yomigana and romaji of the drafted text, one at a time
   } catch {
     toast("Auto-segment failed.", "err");
   } finally {
@@ -1295,6 +1325,7 @@ list.addEventListener("click", (e) => {
   }
   if (!act) { if (sel !== s.id) select(s.id); return; }
   if (act !== "del") select(s.id);
+  if (act === "rev" && !PILOT) return setAsrChecked(s);
   if (act === "rev") { setReviewed(s, !s.reviewed); if (s.reviewed && queueOnly) afterReview(); return; }
   if (act === "play") toggleSeg(s);
   else if (act === "read") { pushUndo(); draftReading(s.id, "text", "", true); }
@@ -1441,6 +1472,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "s" && s) split(s);
   else if (k === "m" && s) merge(s);
   else if (k === "r" && s && PILOT) { setReviewed(s); if (queueOnly) afterReview(); }
+  else if (k === "r" && s && !PILOT) setAsrChecked(s);
   else if (/^[1-9]$/.test(k) && s && EMOTIONS[k - 1]) setEmotion(s, EMOTIONS[k - 1].id);
   else if ((k === "Delete" || k === "Backspace") && s) remove(s);
   else if (k === "+" || k === "=") setZoom(pps * 1.5);
