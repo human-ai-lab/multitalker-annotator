@@ -67,13 +67,12 @@ from scipy.ndimage import median_filter
 from tools import fsio
 from tools import pilot as pilot_mod
 from tools import reading
-from tools.common import CHIRP_DUR, load_session
+from tools.common import CHIRP_DUR, ROOM_MICS, load_session
 from tools.draft_rttm import frame_energy_db, segments
 from tools.utterances import UNLABELED, read_rttm
 
 STATIC = Path(__file__).parent.parent / "static"
 PEAK_HZ = 200          # waveform resolution sent to the page (min/max pairs per second, roughly)
-ROOM_MICS = ("center", "lav")
 MAX_SEGMENTS, MAX_TEXT = 20000, 5000
 ASR_DRAFT = "asr_draft.json"   # next to transcript.json: the first-draft text for the segments Auto-segment will make (tools.asr_draft)
 SCRIPTS = ("text", "kana", "pitch", "romaji")  # as written (kanji), yomigana, pitch per mora, romaji
@@ -266,25 +265,36 @@ def draft(sdir: Path, meta: dict, tl: str, base: Path, devices: list[str]) -> di
             for s, e in silence_segments(files[dev], chirp_times(sdir, meta, tl, dev)):
                 rows.append({"device": dev, "start": s, "end": e})
     rows.sort(key=lambda r: (r["start"], r["device"]))
-    texts = asr_texts(base)
+    texts, warning = asr_texts(base)
+    if warning is None and tl == "aligned" and not (base / ASR_DRAFT).exists() and (sdir / ASR_DRAFT).is_file():
+        warning = (f"{ASR_DRAFT} in the session folder was made before the session was aligned, on another timeline, so its text is not used. "
+                   "Run `python -m tools.asr_draft` again.")
     n = 0
     for r in rows:
         t = texts.get((r["device"], round(r["start"], 3), round(r["end"], 3)))
         if t:       # exact boundaries only: if the segmentation changed since tools.asr_draft ran, no stale text is attached
             r["text"], r["asr"] = t, True
             n += 1
-    return {"source": source, "segments": rows, "asr": n}
+    return {"source": source, "segments": rows, "asr": n} | ({"asr_warning": warning} if warning else {})
 
 
-def asr_texts(base: Path) -> dict[tuple[str, float, float], str]:
-    """(device, start, end) -> text from asr_draft.json (written by tools.asr_draft). Empty when there is no such file, or it
-    is not readable: Auto-segment must work without it."""
+def asr_texts(base: Path) -> tuple[dict[tuple[str, float, float], str], str | None]:
+    """((device, start, end) -> text from asr_draft.json (written by tools.asr_draft), a warning for the page or None).
+    Auto-segment must work without the file, so a damaged or out-of-date one gives no text, never an error; but the
+    page is told, because "no text" would otherwise read as "the recognizer heard nothing". No file: no warning."""
+    path = base / ASR_DRAFT
+    if not path.exists():
+        return {}, None
     try:
-        doc = json.loads((base / ASR_DRAFT).read_text(encoding="utf-8"))
-        return {(g["device"], round(float(g["start"]), 3), round(float(g["end"]), 3)): g["text"].strip()
-                for g in doc["segments"] if isinstance(g["text"], str) and g["text"].strip()}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        texts = {(g["device"], round(float(g["start"]), 3), round(float(g["end"]), 3)): g["text"].strip()
+                 for g in doc["segments"] if isinstance(g["text"], str) and g["text"].strip()}
+        made_for = (doc.get("source") or {}).get("alignment_sha1")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return {}, f"{ASR_DRAFT} could not be read, so no ASR text was attached. Run `python -m tools.asr_draft` again."
+    if made_for and made_for != pilot_mod.sha1_file(base / "alignment.json"):   # the tracks were aligned again after the text was made
+        return {}, f"{ASR_DRAFT} was made for an earlier alignment of this session, so its text is not used. Run `python -m tools.asr_draft` again."
+    return texts, None
 
 
 # ---------------- face video ----------------
@@ -502,7 +512,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
                 out.append({"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
                             "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
                             "tracks": list(track_files(meta, base)),
-                            "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip())})
+                            "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip() and not g.get("asr"))})  # drafted text nobody checked is not done
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # a broken session folder should not hide the others
         return sorted(out, key=lambda s: -s["started_at_ms"])

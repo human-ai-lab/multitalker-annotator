@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from tools.common import load_session
+from tools.common import ROOM_MICS, load_session
 from tools.pilot import FLAG, device_map, merge_turns, sha1_file
 
 SR = 16000
@@ -155,7 +155,6 @@ def haas_preflight(a):
                  "(a code-switching session needs it).")
     try:
         import haas_asr
-        import haas_asr.fast
         return haas_asr
     except ImportError as e:
         sys.exit(f"Cannot import haas_asr ({e}). Haas pins torch and NeMo, so give it its own environment, made from its lock file:\n"
@@ -179,7 +178,8 @@ def make_haas(a, enroll: dict[str, np.ndarray]):
         sys.exit(f"{a.model} has no writing modes (--haas-mode {a.haas_mode} needs Haas-ja-v1.5).")
     fast = None
     try:
-        fast = haas_asr.fast.accelerate(model)
+        from haas_asr import fast as haas_fast      # optional: its own imports may be missing while the model itself runs
+        fast = haas_fast.accelerate(model)
     except Exception as e:      # the plain NeMo path gives the same text up to rounding, only slower
         print(f"Warning: fast inference unavailable ({e}); using the plain path.")
     engine = fast if fast is not None else model
@@ -268,7 +268,7 @@ def session_main(a) -> None:
     rows = drafted["segments"]
     if not rows:
         sys.exit("No speech was found to draft text for.")
-    if drafted["source"] == "silence" and len({r["device"] for r in rows} - set(annotate.ROOM_MICS)) > 1:
+    if drafted["source"] == "silence" and len({r["device"] for r in rows} - set(ROOM_MICS)) > 1:
         print("Note: these segments come from pauses in each track, so crosstalk can make the same speech appear on both. Focus mode picks each\n"
               "speaker's voiceprint from where only they have a segment: with strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances`\n"
               "(recorder repo) first, which reject crosstalk, and then run this again.")
@@ -276,8 +276,8 @@ def session_main(a) -> None:
     enroll = {}
     if a.engine == "haas" and not a.no_focus:
         # a room mic hears everyone: its segments are not "somebody else talking" and must not shrink the speakers' solo speech
-        segs = [{"speaker_id": r["device"], "start": r["start"], "end": r["end"]} for r in rows if r["device"] not in annotate.ROOM_MICS]
-        enroll = {dev: enrollment_clip(x, solo_regions(segs, dev)) for dev, x in tracks.items() if dev not in annotate.ROOM_MICS}
+        segs = [{"speaker_id": r["device"], "start": r["start"], "end": r["end"]} for r in rows if r["device"] not in ROOM_MICS]
+        enroll = {dev: enrollment_clip(x, solo_regions(segs, dev)) for dev, x in tracks.items() if dev not in ROOM_MICS}
     transcribe, asr_info = make_transcriber(a, enroll)
     out_rows = []
     for i, r in enumerate(rows, 1):
@@ -289,11 +289,16 @@ def session_main(a) -> None:
         print(f"Without focus (their segments may hold the other person's voice, check them closely): {', '.join(unfocused)}.")
     out = base / annotate.ASR_DRAFT
     replaced = out.exists()
-    doc = {"asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"),
-           "source": {"segments_from": drafted["source"], "timeline": tl, "recorder_session": meta.get("session_id")}, "segments": out_rows}
+    # alignment_sha1: the page ignores this text once the session has been aligned again (its boundaries no longer mean the same audio)
+    source = {"segments_from": drafted["source"], "timeline": tl, "recorder_session": meta.get("session_id"),
+              "alignment_sha1": sha1_file(base / "alignment.json") if tl == "aligned" else None}
+    doc = {"asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"), "source": source, "segments": out_rows}
     annotate.fsio.write_atomic(out, json.dumps(doc, ensure_ascii=False, indent=1))
     print(f"{'Replaced' if replaced else 'Wrote'} {out}: {len(out_rows)} segments ({sum(not g['text'] for g in out_rows)} with no text). "
           f"Open the page and press Auto-segment: it fills in this text, marked as not checked yet.")
+    if tl == "raw":
+        print("Note: this session is not aligned, so the text is on the raw timeline. If you run `python -m tools.align` afterwards the page "
+              "does not use it: run this tool again then.")
 
 
 def main() -> None:
@@ -366,7 +371,10 @@ def main() -> None:
 
     enroll = {}
     if a.engine == "haas" and not a.no_focus:
-        enroll = {spk: enrollment_clip(x, solo_regions(vad["segments"], spk)) for spk, x in tracks.items()}
+        # a room mic hears everyone: its segments are not "somebody else talking" and it gets no voiceprint (as in default mode)
+        room = lambda spk: dev[spk] in ROOM_MICS
+        wearers = [g for g in vad["segments"] if not room(g["speaker_id"])]
+        enroll = {spk: enrollment_clip(x, solo_regions(wearers, spk)) for spk, x in tracks.items() if not room(spk)}
     transcribe, asr_info = make_transcriber(a, enroll)
 
     segs = []

@@ -1227,7 +1227,6 @@ function split(s) {
   const b = newSeg(s.device, +t.toFixed(3), s.end, s.emotion);
   for (const k of RATINGS) b[k] = s[k];   // both halves keep the ratings, like the emotion; change either one after
   b.flag = s.flag;
-  b.asr = s.asr;    // drafted text cut in two: both halves are still unchecked
   // pilot mode: the new half inherits the speech intervals of what it was cut from, not the whole span. The whole chain
   // goes along (nearest first), so cutting a half again before the first cut is saved, or deleting the middle one, still
   // leads back to a saved turn.
@@ -1238,6 +1237,10 @@ function split(s) {
     s.text = whole.slice(0, caret).trimEnd();
     b.text = whole.slice(caret).trimStart();
   }
+  // drafted text cut in two: each half that still holds some of it is unchecked; a half with no text has nothing to check
+  const unchecked = s.asr;
+  s.asr = unchecked && !!s.text.trim();
+  b.asr = unchecked && !!b.text.trim();
   segs.push(b);
   changed();
   if (caret != null) {
@@ -1294,6 +1297,7 @@ async function autoSegment() {
       segs.push(s);
     }
     changed();
+    if (r.asr_warning) toast(r.asr_warning, "err", 12000);   // the ASR file was there but could not be used: not the same as "the recognizer heard nothing"
     toast(`${r.segments.length} segments drafted from ${r.source === "silence" ? "the pauses in the audio" : r.source}` +
       (drafted.length ? `, ${drafted.length} with text from the speech recognizer: listen and correct it, then press R to mark it checked. ` : ". ") +
       "Check the edges as you go.");

@@ -260,6 +260,15 @@ def test_fast_inference_failing_falls_back_and_says_so(tmp_path, monkeypatch, ca
     assert asr["fast"] is False and not any(c["fast"] for c in fake.calls) and "fast inference unavailable" in capsys.readouterr().out
 
 
+def test_a_missing_fast_module_falls_back_to_the_plain_path(tmp_path, monkeypatch, capsys):
+    fake = FakeHaas(monkeypatch)
+    monkeypatch.delattr(sys.modules["haas_asr"], "fast")
+    monkeypatch.setitem(sys.modules, "haas_asr.fast", None)          # `from haas_asr import fast` raises ImportError, as when its own imports are missing
+    sdir, pdir = make_recording(tmp_path, SEGS)
+    asr = run_main(monkeypatch, sdir, pdir, "--engine", "haas")["asr"]
+    assert asr["fast"] is False and fake.calls and not any(c["fast"] for c in fake.calls) and "fast inference unavailable" in capsys.readouterr().out
+
+
 def test_the_draft_stays_write_once_with_haas(tmp_path, monkeypatch):
     FakeHaas(monkeypatch)
     sdir, pdir = make_recording(tmp_path, SEGS)
@@ -273,13 +282,14 @@ def test_the_draft_stays_write_once_with_haas(tmp_path, monkeypatch):
 # ---------------- the engines that were already there still work through the new (audio, speaker) call ----------------
 def test_whisper_engine_still_runs_and_keeps_its_hallucination_filter(tmp_path, monkeypatch):
     fw = types.ModuleType("faster_whisper")
-    seen = {}
+    seen, clips = {}, []
 
     class WhisperModel:
         def __init__(self, name, device, compute_type):
             seen["model"] = name
 
         def transcribe(self, x, **k):
+            clips.append(x)
             return [types.SimpleNamespace(text="ご視聴ありがとうございました", no_speech_prob=0.1, avg_logprob=-0.2)], None
     fw.WhisperModel = WhisperModel
     monkeypatch.setitem(sys.modules, "faster_whisper", fw)
@@ -287,3 +297,7 @@ def test_whisper_engine_still_runs_and_keeps_its_hallucination_filter(tmp_path, 
     doc = run_main(monkeypatch, sdir, pdir)
     assert seen["model"] == "large-v3" and doc["asr"]["engine"] == "faster-whisper" and doc["asr"]["filter"] == "v2"
     assert [s["text"] for s in doc["segments"]] == ["", ""] and all(s["asr_dropped"] for s in doc["segments"])
+    # what reached the model: each turn's own speaker's track, with PAD_S of context on both sides, not silence or the other track
+    assert len(clips) == 2 and [round(len(c) / SR, 2) for c in clips] == [1 + 2 * D.PAD_S, 1 + 2 * D.PAD_S]
+    for clip, spk in zip(clips, ("spk1", "spk2")):
+        assert np.argmax(np.abs(np.fft.rfft(clip))) * SR / len(clip) == pytest.approx(TONE[spk], abs=2)

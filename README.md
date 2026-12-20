@@ -132,7 +132,7 @@ replace it). Auto-segment then fills in the text, with the yomigana and romaji d
 the ones it was made for: if you re-segmented in between, nothing stale is filled in. Each such segment shows **⚠ ASR text: check**, and
 the counter says `N ASR text to check` and does not count it as transcribed. Listen, correct the text, then press **R** (or click the
 badge) to mark it checked; a segment you split keeps the mark on both halves. The mark is saved with the transcript, not in the
-table. Several devices need the aligned timeline, and with strong crosstalk `tools.draft_rttm` should have made the segments, or the
+table. The session list does not count such a segment as done either. A session needs to be aligned **before** you run `tools.asr_draft`: the text belongs to the timeline it was made on, so after `tools.align` (or running it again) the page does not use the old file and says so (run `tools.asr_draft` again); a file that cannot be read is reported the same way instead of being skipped silently. Several devices need the aligned timeline, and with strong crosstalk `tools.draft_rttm` should have made the segments, or the
 voiceprints of Haas's focus mode can be taken from the wrong stretches (the run says so).
 
 With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.

@@ -89,6 +89,50 @@ def test_a_damaged_asr_draft_never_breaks_auto_segment(tmp_path, content):
     assert len(out["segments"]) == 4 and out["asr"] == 0 and all("text" not in r for r in out["segments"])
 
 
+def test_a_damaged_asr_draft_is_reported_not_silently_ignored(tmp_path):
+    sdir, base = make_default(tmp_path)
+    assert "asr_warning" not in drafted(sdir, base)                      # no file: nothing to warn about
+    for content in ("{not json", '{"segments": [{"device": "spk1", "start": HUGE, "end": 2, "text": "a"}]}'):
+        (base / "asr_draft.json").write_text(content.replace("HUGE", "1" + "0" * 400))   # a huge integer: float() overflows
+        out = drafted(sdir, base)
+        assert out["asr"] == 0 and len(out["segments"]) == 4 and "could not be read" in out["asr_warning"]
+
+
+def test_text_made_for_an_earlier_alignment_is_not_attached(tmp_path, monkeypatch):
+    FakeHaas(monkeypatch)
+    sdir, base = make_default(tmp_path)
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert drafted(sdir, base)["asr"] == 4 and "asr_warning" not in drafted(sdir, base)
+    (base / "alignment.json").write_text(json.dumps({"start_chirp_at_s": 0.9}))      # aligned again: same boundaries, other audio
+    out = drafted(sdir, base)
+    assert out["asr"] == 0 and "earlier alignment" in out["asr_warning"] and all("text" not in r for r in out["segments"])
+
+
+def test_a_draft_without_a_fingerprint_is_still_used(tmp_path):
+    sdir, base = make_default(tmp_path)         # written by an older version of the tool: no source.alignment_sha1
+    (base / "asr_draft.json").write_text(json.dumps({"source": {"segments_from": "draft.rttm"}, "segments": [
+        {"device": "spk1", "start": 1, "end": 6, "text": "a"}]}))
+    out = drafted(sdir, base)
+    assert out["asr"] == 1 and "asr_warning" not in out
+
+
+def test_text_made_before_alignment_is_flagged_once_the_session_is_aligned(tmp_path, monkeypatch, capsys):
+    FakeHaas(monkeypatch)
+    sdir, base = make_default(tmp_path, aligned=False)       # two raw tracks: refused, so use one device
+    meta = meta_of(sdir)
+    del meta["devices"]["spk2"]
+    (sdir / "session.json").write_text(json.dumps(meta))
+    monkeypatch.setattr(annotate, "draft", lambda *a: {"source": "silence", "segments": [{"device": "spk1", "start": 1.0, "end": 6.0}]})
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert (sdir / "asr_draft.json").exists() and "not aligned" in capsys.readouterr().out
+    monkeypatch.undo()
+    (sdir / "aligned").mkdir(exist_ok=True)
+    sf.write(str(sdir / "aligned" / "spk1.wav"), np.zeros(SR, np.float32), SR)      # tools.align has run: the page switches timeline
+    (sdir / "aligned" / "draft.rttm").write_text(rttm([("spk1", 1, 6)]))
+    out = annotate.draft(sdir, meta, "aligned", sdir / "aligned", ["spk1"])
+    assert out["asr"] == 0 and "before the session was aligned" in out["asr_warning"]
+
+
 def test_empty_asr_text_is_not_attached(tmp_path):
     sdir, base = make_default(tmp_path)
     (base / "asr_draft.json").write_text(json.dumps({"segments": [{"device": "spk1", "start": 1, "end": 6, "text": "  "}]}))
@@ -146,6 +190,32 @@ def test_room_mics_get_no_voiceprint(tmp_path, monkeypatch):
     run(monkeypatch, sdir, "--engine", "haas")
     assert [c["speaker"] for c in fake.calls] == ["voiceprint@220", None]
     assert list(json.loads((base / "asr_draft.json").read_text())["asr"]["focus_by_speaker"]) == ["spk1"]
+
+
+def test_the_session_list_does_not_count_unchecked_asr_text_as_done(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    sdir, _ = make_default(tmp_path)
+    annotate.save_transcript(sdir, meta_of(sdir), {"rev": 0, "segments": [
+        seg("spk1", 1, 6, "drafted", asr=True), seg("spk2", 8, 9, "checked"), seg("spk1", 10, 12, "")]})
+    app = FastAPI(); app.include_router(annotate.make_router(lambda: sdir.parent))
+    row = TestClient(app).get("/api/annotate/sessions").json()[0]
+    assert (row["done"], row["segments"]) == (1, 3)
+
+
+def test_a_room_mic_in_pilot_vad_does_not_block_enrollment(tmp_path, monkeypatch):
+    from tests.test_asr_draft import make_recording, run_main
+    fake = FakeHaas(monkeypatch)
+    # spk1 talks 1-6; the room mic "center" has a segment at 3-4 of its own: it must not cut spk1's solo speech
+    sdir, pdir = make_recording(tmp_path, [{"id": "a", "speaker_id": "spk1", "start": 1, "end": 6, "vad": {"flag": "clean"}},
+                                           {"id": "b", "speaker_id": "center", "start": 3, "end": 4, "vad": {"flag": "clean"}}])
+    meta = meta_of(sdir)
+    meta["devices"]["center"] = dict(meta["devices"]["spk1"], wav_file="center.wav")
+    (sdir / "session.json").write_text(json.dumps(meta))
+    sf.write(str(sdir / "aligned" / "center.wav"), np.zeros(SR * 14, np.float32), SR)
+    doc = run_main(monkeypatch, sdir, pdir, "--engine", "haas")
+    assert doc["asr"]["enroll_s"] == {"spk1": 5.0} and list(doc["asr"]["focus_by_speaker"]) == ["spk1"]
+    assert [c["speaker"] for c in fake.calls] == ["voiceprint@220", None]      # the room mic's own turn: no voiceprint
 
 
 # ---------------- the flag survives saves ----------------
