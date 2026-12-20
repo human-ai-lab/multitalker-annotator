@@ -228,6 +228,8 @@ python -m corpus vad session.json -o PILOT/P1/vad.json        # segments + cross
 .venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --model large-v3 --language ja
 # or, Japanese only, no GPU, ~15x faster: the sherox toolkit's (github.com/bagustris/sherox, expected at ../sherox) NeMo Parakeet CTC (sherpa-onnx is in requirements-ai.txt):
 .venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine sherox
+# or Haas-ja (Japanese only, GPU or CPU), which follows each speaker's voice so the other person's voice in their mic stays out of the draft (see "Haas first draft" below):
+../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
 .venv/bin/python -m tools.annotate recordings/<session> --pilot PILOT --pilot-id P1 --annotator r1
 .venv/bin/python -m tools.annotate recordings/<session> --pilot PILOT --pilot-id P2 --annotator r2 --second
 python -m corpus pilot-report PILOT --speakers 30             # (HAI001 repo)
@@ -263,6 +265,28 @@ annotator, or the other role, wrote: r2 without `--second` cannot overwrite r1's
 r1's primary work; and the independent second annotation must be by a different annotator than the primary. The timer
 state in the browser is kept per annotator and role.
 
+**Haas first draft (`--engine haas`).** [Haas-ja-v1.5](https://github.com/third-intelligence/Haas-ASR) is a Japanese-only
+model with a focus mode: given a short clip of one person alone, it follows that voice in noisy or overlapping speech. Each
+iPad's close-talk mic also hears the other person, and a plain model writes that down as if the wearer said it. Here each speaker's
+voiceprint is made from up to 30 s of the stretches of `vad.json` where nobody else is speaking (0.3 s margin; flagged segments are
+not used), cut from that speaker's own aligned track, and every turn of that speaker is transcribed with it. The annotator then checks
+the draft instead of typing it. A speaker with less than 3 s of such speech is transcribed without focus, with a warning
+(`--no-focus` turns focus off for everyone). On synthetic two-voice speech where the other voice reached the mic at the same level (0 dB), the plain model wrote the other person's sentence for the wearer's turn, and focus wrote the wearer's own words; on clean speech the two are identical. Real iPad recordings are not measured yet.
+
+- **Setup.** Haas pins torch and NeMo, so it gets its own environment from its lock file; a plain `pip install` of it picks a newer torch
+  that NeMo cannot import. About 8.5 GB: 7 GB for the environment, 1.2 GB for the model.
+  ```bash
+  git clone https://github.com/third-intelligence/Haas-ASR ../Haas-ASR && (cd ../Haas-ASR && uv sync)
+  uv pip install -p ../Haas-ASR/.venv -r requirements.txt soxr
+  ../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
+  ```
+- **Style.** `--haas-mode verbatim` (default) keeps fillers and restarts, so the annotator can wrap them in `(F …)`; `intended` drops them.
+  Haas does not make up video-outro phrases, so the Whisper hallucination filter is not applied to it (`filter: none` in `draft.json`).
+- **Long turns.** A turn over 30 s is cut at its quietest points by Haas itself, and every piece gets the voiceprint.
+- **Recorded in `draft.json`:** model, `haas_asr` version, mode, whether focus was used, whether the fast engine was, and seconds of enrollment per speaker.
+- **Not Haas-ja-v1.0.** It cannot follow a speaker or write in a style; `--no-focus` still works with it.
+- Speed: 4 turns, 70 s of audio took 2.5 min on an RTX 5090, mostly loading the model.
+
 **Checks on startup and on every open** (a bad setup stops at the command line, or the page says why):
 the recording is the one `vad.json` was made for (`metadata.recorder_session`); the recording is aligned
 (`aligned/alignment.json`, even with one device); every speaker in `vad.json` has a device and aligned audio; `draft.json`
@@ -292,7 +316,7 @@ against `speech` and does not show them, with either corpus version. `language` 
 tools/annotate.py     page backend and launcher (python -m tools.annotate)
 tools/reading.py      よみがな and romaji drafts
 tools/pilot.py        pilot mode (segmentation review, transcription, QA, timer)
-tools/asr_draft.py    ASR first draft for pilot mode
+tools/asr_draft.py    ASR first draft for pilot mode (faster-whisper, sherox, or Haas with per-speaker focus)
 tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
 tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
 tools/fsio.py         atomic writes, backups, unreadable-vs-new, --recover
