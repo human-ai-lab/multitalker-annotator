@@ -59,7 +59,7 @@ def test_enrollment_clip_without_solo_speech_is_empty():
 # ---------------- the engine end to end, against a fake haas_asr ----------------
 class FakeHaas:
     """Stands in for haas_asr: a voiceprint is the dominant frequency of its enrollment, so a test can tell whose audio made it."""
-    def __init__(self, monkeypatch, modes=("verbatim", "intended"), can_follow=True, fast_ok=True):
+    def __init__(self, monkeypatch, modes=("verbatim", "intended"), can_follow=True, fast_ok=True, embed_error=None):
         self.calls, self.embedded, self.loaded = [], [], []
         outer = self
         mod, fast = types.ModuleType("haas_asr"), types.ModuleType("haas_asr.fast")
@@ -70,14 +70,16 @@ class FakeHaas:
         m = Model()
         if modes:
             m.modes = list(modes)
+        m.has_speaker_condition = can_follow
+        self.embed_error = embed_error
 
         def load_model(name, device="auto"):
             outer.loaded.append((name, device))
             return m
 
         def embed_speaker(model, audio):
-            if not can_follow:
-                raise ValueError("this model cannot follow a speaker")
+            if outer.embed_error:
+                raise ValueError(outer.embed_error)
             spec = np.abs(np.fft.rfft(audio))
             freq = round(float(np.argmax(spec)) * SR / len(audio))
             outer.embedded.append((freq, len(audio) / SR))
@@ -139,7 +141,7 @@ def test_haas_records_how_the_draft_was_made(tmp_path, monkeypatch):
     sdir, pdir = make_recording(tmp_path, SEGS)
     asr = run_main(monkeypatch, sdir, pdir, "--engine", "haas", "--haas-mode", "intended", "--device", "cuda", "--model", "me/own")["asr"]
     assert asr == {"engine": "haas", "model": "me/own", "language": "ja", "haas_asr": "9.9.9", "mode": "intended", "focus": True,
-                   "fast": True, "enroll_s": {"spk1": 5.7, "spk2": 0.0}, "filter": "none"}
+                   "focus_by_speaker": {"spk1": True, "spk2": False}, "fast": True, "enroll_s": {"spk1": 5.7, "spk2": 0.0}, "filter": "v2-rate"}
 
 
 def test_no_focus_makes_no_voiceprints(tmp_path, monkeypatch):
@@ -147,7 +149,7 @@ def test_no_focus_makes_no_voiceprints(tmp_path, monkeypatch):
     sdir, pdir = make_recording(tmp_path, SEGS)
     asr = run_main(monkeypatch, sdir, pdir, "--engine", "haas", "--no-focus")["asr"]
     assert fake.embedded == [] and {c["speaker"] for c in fake.calls} == {None}
-    assert asr["focus"] is False and asr["enroll_s"] == {}
+    assert asr["focus"] is False and asr["enroll_s"] == {} and asr["focus_by_speaker"] == {}
 
 
 def test_a_turn_over_thirty_seconds_goes_whole_to_haas_which_cuts_it_itself(tmp_path, monkeypatch):
@@ -156,6 +158,22 @@ def test_a_turn_over_thirty_seconds_goes_whole_to_haas_which_cuts_it_itself(tmp_
     doc = run_main(monkeypatch, sdir, pdir, "--engine", "haas")
     long_turn = next(c for c in fake.calls if c["seconds"] > 30)
     assert len(doc["segments"]) == 2 and long_turn["speaker"] == "voiceprint@220" and long_turn["seconds"] == pytest.approx(49 + 0.4, abs=0.05)
+
+
+def test_the_run_names_the_speakers_that_had_no_focus(tmp_path, monkeypatch, capsys):
+    FakeHaas(monkeypatch)
+    sdir, pdir = make_recording(tmp_path, SEGS)
+    run_main(monkeypatch, sdir, pdir, "--engine", "haas")
+    summary = [l for l in capsys.readouterr().out.splitlines() if l.startswith("Without focus")]
+    assert len(summary) == 1 and summary[0].endswith(": spk2.")
+
+
+def test_a_runaway_decode_is_still_dropped_for_haas_and_kept_under_asr_dropped(tmp_path, monkeypatch):
+    FakeHaas(monkeypatch)
+    sdir, pdir = make_recording(tmp_path, [seg("spk1", 1, 2), seg("spk2", 8, 9)])
+    monkeypatch.setattr(sys.modules["haas_asr"], "transcribe_longform", lambda *a, **k: "はい" * 40)    # 80 characters in 1 s
+    doc = run_main(monkeypatch, sdir, pdir, "--engine", "haas")
+    assert [s["text"] for s in doc["segments"]] == ["", ""] and [s["asr_dropped"] for s in doc["segments"]] == ["はい" * 40] * 2
 
 
 def test_stock_outro_text_is_not_dropped_for_haas_but_is_for_whisper(tmp_path, monkeypatch):
@@ -173,6 +191,35 @@ def test_haas_refuses_other_languages_and_writes_nothing(tmp_path, monkeypatch, 
     with pytest.raises(SystemExit) as e:
         run_main(monkeypatch, sdir, pdir, "--engine", "haas", "--language", language)
     assert "Japanese only" in str(e.value) and not (pdir / "draft.json").exists() and fake.loaded == []
+
+
+def test_haas_flags_with_another_engine_are_refused_not_ignored(tmp_path, monkeypatch):
+    sdir, pdir = make_recording(tmp_path, SEGS)
+    for flags in (["--no-focus"], ["--haas-mode", "intended"]):
+        with pytest.raises(SystemExit) as e:
+            run_main(monkeypatch, sdir, pdir, "--engine", "sherox", *flags)
+        assert "only apply to --engine haas" in str(e.value) and not (pdir / "draft.json").exists()
+
+
+def test_the_language_and_install_checks_come_before_any_audio_is_read(tmp_path, monkeypatch):
+    # the recording does not exist: the error must be about the flag, not about the missing session
+    monkeypatch.setattr(sys, "argv", ["asr_draft", str(tmp_path / "nope"), "--pilot", str(tmp_path), "--pilot-id", "P1", "--engine", "haas", "--language", "en"])
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert "Japanese only" in str(e.value)
+    monkeypatch.setitem(sys.modules, "haas_asr", None)
+    monkeypatch.setattr(sys, "argv", ["asr_draft", str(tmp_path / "nope"), "--pilot", str(tmp_path), "--pilot-id", "P1", "--engine", "haas"])
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert "uv sync" in str(e.value)
+
+
+def test_a_bad_enrollment_is_reported_as_that_not_as_a_model_that_cannot_follow(tmp_path, monkeypatch):
+    FakeHaas(monkeypatch, embed_error="enrollment contains NaN")
+    sdir, pdir = make_recording(tmp_path, SEGS)
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, sdir, pdir, "--engine", "haas")
+    assert "spk1's voiceprint" in str(e.value) and "NaN" in str(e.value) and "cannot follow" not in str(e.value)
 
 
 def test_haas_missing_install_says_how_to_install_it(tmp_path, monkeypatch):

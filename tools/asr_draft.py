@@ -47,13 +47,14 @@ MAX_CPS = 14.0          # Japanese characters per second; speech is about 5-9
 SHORT_S = 1.5
 
 
-def hallucinated(text: str, dur: float) -> bool:
+def hallucinated(text: str, dur: float, outros: bool = True) -> bool:
+    """outros=False keeps only the rate rule: the stock-phrase rules are about Whisper's habit, the rate rule about any decoder running away."""
     t = re.sub(r"[、。,.!?！？…\s]", "", text)
     if not t:
         return False
-    if dur < SHORT_S and (OUTRO_FULL.fullmatch(t) or OUTRO_SHORT.fullmatch(t)):
+    if outros and dur < SHORT_S and (OUTRO_FULL.fullmatch(t) or OUTRO_SHORT.fullmatch(t)):
         return True
-    if OUTRO_FULL.fullmatch(t) and ("視聴" in t or "清聴" in t or "登録" in t or "高評価" in t):
+    if outros and OUTRO_FULL.fullmatch(t) and ("視聴" in t or "清聴" in t or "登録" in t or "高評価" in t):
         return True                     # nobody says these in a discussion, at any length
     n_ja = len(JA_CHAR.findall(t))
     return n_ja >= 0.5 * len(t) and n_ja / max(dur, 0.1) > MAX_CPS
@@ -140,18 +141,24 @@ def enrollment_clip(track: np.ndarray, regions: list[tuple[float, float]], max_s
     return np.concatenate(parts) if parts else np.zeros(0, np.float32)
 
 
-def make_haas(a, enroll: dict[str, np.ndarray]):
+def haas_preflight(a):
+    """The checks that need no audio and no model, so a wrong flag or a missing install fails at once, not after the tracks are read."""
     if (a.language or "") != "ja":
         sys.exit(f"--engine haas is Japanese only, but --language is {a.language!r}: use --engine whisper for other languages "
                  "(a code-switching session needs it).")
     try:
         import haas_asr
         import haas_asr.fast
+        return haas_asr
     except ImportError as e:
         sys.exit(f"Cannot import haas_asr ({e}). Haas pins torch and NeMo, so give it its own environment, made from its lock file:\n"
                  "  git clone https://github.com/third-intelligence/Haas-ASR ../Haas-ASR && (cd ../Haas-ASR && uv sync)\n"
                  "  uv pip install -p ../Haas-ASR/.venv -r requirements.txt soxr\n"
                  "and run this tool with ../Haas-ASR/.venv/bin/python (a plain `pip install` picks a newer torch that NeMo cannot import).")
+
+
+def make_haas(a, enroll: dict[str, np.ndarray]):
+    haas_asr = haas_preflight(a)
     print(f"Loading {a.model} on {a.device} (the first run downloads it)…")
     try:
         model = haas_asr.load_model(a.model, device=a.device)
@@ -170,6 +177,8 @@ def make_haas(a, enroll: dict[str, np.ndarray]):
         print(f"Warning: fast inference unavailable ({e}); using the plain path.")
     engine = fast if fast is not None else model
     prints: dict[str, object] = {}
+    if enroll and not getattr(model, "has_speaker_condition", False):
+        sys.exit(f"{a.model} cannot follow a speaker: pass --no-focus, or use Haas-ja-v1.5.")
     for spk, clip in sorted(enroll.items()):
         if len(clip) < ENROLL_MIN_S * SR:
             print(f"Warning: {spk} has {len(clip) / SR:.1f} s of speech with nobody else talking (need {ENROLL_MIN_S:.0f} s): "
@@ -177,14 +186,14 @@ def make_haas(a, enroll: dict[str, np.ndarray]):
             continue
         try:
             prints[spk] = haas_asr.embed_speaker(model, np.ascontiguousarray(clip, dtype=np.float32))
-        except ValueError as e:
-            sys.exit(f"{a.model} cannot follow a speaker ({e}): pass --no-focus, or use Haas-ja-v1.5.")
+        except Exception as e:
+            sys.exit(f"Cannot make {spk}'s voiceprint from {len(clip) / SR:.1f} s of their solo speech: {e}")
 
     def run(x: np.ndarray, spk: str | None = None) -> str:
         # transcribe_longform cuts a turn over 30 s at its quietest points; the voiceprint follows every piece
         return haas_asr.transcribe_longform(engine, np.ascontiguousarray(x, dtype=np.float32), mode=mode, speaker=prints.get(spk)).strip()
     info = {"engine": "haas", "model": a.model, "language": "ja", "haas_asr": getattr(haas_asr, "__version__", "unknown"),
-            "mode": mode, "focus": bool(prints), "fast": fast is not None,
+            "mode": mode, "focus": bool(prints), "focus_by_speaker": {spk: spk in prints for spk in sorted(enroll)}, "fast": fast is not None,
             "enroll_s": {spk: round(len(c) / SR, 1) if spk in prints else 0.0 for spk, c in sorted(enroll.items())}}
     return run, info
 
@@ -250,9 +259,13 @@ def main() -> None:
     a = ap.parse_args()
     if a.model is None:
         a.model = HAAS_MODEL if a.engine == "haas" else "large-v3"
+    if a.engine != "haas" and (a.no_focus or a.haas_mode != "verbatim"):
+        sys.exit(f"--no-focus and --haas-mode only apply to --engine haas, not --engine {a.engine}: the draft is written once, so they are not ignored quietly.")
 
     if a.pilot_id in ("", ".", "..") or Path(a.pilot_id).name != a.pilot_id or "\\" in a.pilot_id:
         sys.exit(f"--pilot-id must be one folder name inside {a.pilot}, not {a.pilot_id!r}.")
+    if a.engine == "haas":
+        haas_preflight(a)
     sdir = a.pilot / a.pilot_id
     out = sdir / "draft.json"
     if out.exists():
@@ -294,7 +307,8 @@ def main() -> None:
         lo, hi = max(0, int((t["start"] - PAD_S) * SR)), min(len(x), int((t["end"] + PAD_S) * SR))
         text = transcribe(x[lo:hi], t["speaker_id"]) if hi - lo > SR * 0.1 else ""
         seg = {"speaker_id": t["speaker_id"], "start": t["start"], "end": t["end"], "text": text}
-        if a.engine != "haas" and hallucinated(text, t["end"] - t["start"]):    # Whisper's habit; Haas wrote nothing for silence, noise or crosstalk-only clips (synthetic audio)
+        # Haas wrote nothing for silence, noise or crosstalk-only clips (synthetic audio), so only the rate rule applies to it
+        if hallucinated(text, t["end"] - t["start"], outros=a.engine != "haas"):
             seg["text"], seg["asr_dropped"] = "", text
             text = f"[dropped: {text}]"
         segs.append(seg)
@@ -302,9 +316,12 @@ def main() -> None:
 
     # where this draft came from: the page refuses to open on a draft whose vad.json or alignment is no longer these
     source = {"vad_sha1": sha1_file(vad_path), "alignment_sha1": sha1_file(align_json), "recorder_session": meta.get("session_id")}
-    doc = {"session_id": vad.get("session_id", a.pilot_id), "asr": dict(asr_info, filter="none" if a.engine == "haas" else "v2"), "source": source, "segments": segs}
+    doc = {"session_id": vad.get("session_id", a.pilot_id), "asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"), "source": source, "segments": segs}
     publish_new(out, json.dumps(doc, ensure_ascii=False, indent=1))
     empty, dropped = sum(not s["text"] for s in segs), sum("asr_dropped" in s for s in segs)
+    unfocused = [k for k, v in (asr_info.get("focus_by_speaker") or {}).items() if not v]
+    if unfocused:
+        print(f"Without focus (their turns may hold the other person's voice, check them closely): {', '.join(unfocused)}.")
     print(f"Wrote {out}: {len(segs)} turns ({empty} with no text, {dropped} of them dropped as likely hallucinations). Now start the page with --pilot {a.pilot} --pilot-id {a.pilot_id}.")
 
 

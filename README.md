@@ -280,11 +280,12 @@ the draft instead of typing it. A speaker with less than 3 s of such speech is t
   uv pip install -p ../Haas-ASR/.venv -r requirements.txt soxr
   ../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
   ```
-  `uv sync` in `../Haas-ASR` removes what was added with `uv pip install`: run the second line again after any `uv sync`.
+  That line only adds packages (fastapi, uvicorn, fugashi and the like): none of the 215 versions locked by Haas changed when I checked. `uv sync` in `../Haas-ASR` removes them again, so run the second line again after any `uv sync`.
 - **Style.** `--haas-mode verbatim` (default) keeps fillers and restarts, so the annotator can wrap them in `(F …)`; `intended` drops them.
-  The Whisper hallucination filter (video-outro phrases) is not applied to Haas (`filter: none` in `draft.json`): on silence, noise and crosstalk-only clips it wrote nothing, but only synthetic audio was tried.
+  Haas gets only the filter's speaking-rate rule (Japanese faster than 14 characters per second is blanked and kept under `asr_dropped`), not the video-outro phrase rules, which are about Whisper (`filter: v2-rate` in `draft.json`): on silence, noise and crosstalk-only clips it wrote nothing, but only synthetic audio was tried.
 - **Long turns.** A turn over 30 s is cut at its quietest points by Haas itself, and every piece gets the voiceprint.
-- **Recorded in `draft.json`:** model, `haas_asr` version, mode, whether focus was used, whether the fast engine was, and seconds of enrollment per speaker.
+- **Recorded in `draft.json`:** model, `haas_asr` version, mode, whether focus was used and for which speaker (`focus_by_speaker`), whether the fast engine was, and seconds of enrollment per speaker. The run also prints the speakers it had no focus for.
+- `--no-focus` and `--haas-mode` are refused with the other engines, since the draft is written once.
 - **Not Haas-ja-v1.0.** It cannot follow a speaker or write in a style; `--no-focus` still works with it.
 - Speed (RTX 5090, GPU only; CPU not measured): 40 turns, 6 min of audio took 38 s including loading the model. The very first run also downloads the 1.2 GB model.
 
