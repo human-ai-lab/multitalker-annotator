@@ -271,7 +271,7 @@ iPad's close-talk mic also hears the other person, and a plain model writes that
 voiceprint is made from up to 30 s of the stretches of `vad.json` where nobody else is speaking (0.3 s margin; flagged segments are
 not used), cut from that speaker's own aligned track, and every turn of that speaker is transcribed with it. The annotator then checks
 the draft instead of typing it. A speaker with less than 3 s of such speech is transcribed without focus, with a warning
-(`--no-focus` turns focus off for everyone). On synthetic two-voice speech where the other voice reached the mic at the same level (0 dB), the plain model wrote the other person's sentence for the wearer's turn, and focus wrote the wearer's own words; on clean speech the two are identical. Real iPad recordings are not measured yet.
+(`--no-focus` turns focus off for everyone). On synthetic two-voice speech where the other voice reached the mic at the same level (0 dB), the plain model wrote the other person's sentence for the wearer's turn, and focus wrote the wearer's own words; on clean speech the two are identical. A turn made only of the other person's voice (the VAD firing on crosstalk, usually flagged `crosstalk_suspect`) came out empty with focus even at 0 dB, while the plain model wrote the other person's sentences. All of this was measured on synthetic text-to-speech audio; real iPad recordings are not measured yet, and Haas itself does not promise that other voices are fully excluded, so still delete turns that are not the wearer's.
 
 - **Setup.** Haas pins torch and NeMo, so it gets its own environment from its lock file; a plain `pip install` of it picks a newer torch
   that NeMo cannot import. About 8.5 GB: 7 GB for the environment, 1.2 GB for the model.
@@ -280,12 +280,13 @@ the draft instead of typing it. A speaker with less than 3 s of such speech is t
   uv pip install -p ../Haas-ASR/.venv -r requirements.txt soxr
   ../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
   ```
+  `uv sync` in `../Haas-ASR` removes what was added with `uv pip install`: run the second line again after any `uv sync`.
 - **Style.** `--haas-mode verbatim` (default) keeps fillers and restarts, so the annotator can wrap them in `(F …)`; `intended` drops them.
-  Haas does not make up video-outro phrases, so the Whisper hallucination filter is not applied to it (`filter: none` in `draft.json`).
+  The Whisper hallucination filter (video-outro phrases) is not applied to Haas (`filter: none` in `draft.json`): on silence, noise and crosstalk-only clips it wrote nothing, but only synthetic audio was tried.
 - **Long turns.** A turn over 30 s is cut at its quietest points by Haas itself, and every piece gets the voiceprint.
 - **Recorded in `draft.json`:** model, `haas_asr` version, mode, whether focus was used, whether the fast engine was, and seconds of enrollment per speaker.
 - **Not Haas-ja-v1.0.** It cannot follow a speaker or write in a style; `--no-focus` still works with it.
-- Speed: 4 turns, 70 s of audio took 2.5 min on an RTX 5090, mostly loading the model.
+- Speed (RTX 5090, GPU only; CPU not measured): 40 turns, 6 min of audio took 38 s including loading the model. The very first run also downloads the 1.2 GB model.
 
 **Checks on startup and on every open** (a bad setup stops at the command line, or the page says why):
 the recording is the one `vad.json` was made for (`metadata.recorder_session`); the recording is aligned

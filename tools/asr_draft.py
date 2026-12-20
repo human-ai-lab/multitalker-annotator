@@ -294,7 +294,7 @@ def main() -> None:
         lo, hi = max(0, int((t["start"] - PAD_S) * SR)), min(len(x), int((t["end"] + PAD_S) * SR))
         text = transcribe(x[lo:hi], t["speaker_id"]) if hi - lo > SR * 0.1 else ""
         seg = {"speaker_id": t["speaker_id"], "start": t["start"], "end": t["end"], "text": text}
-        if a.engine != "haas" and hallucinated(text, t["end"] - t["start"]):    # Whisper's habit; Haas does not invent outros
+        if a.engine != "haas" and hallucinated(text, t["end"] - t["start"]):    # Whisper's habit; Haas wrote nothing for silence, noise or crosstalk-only clips (synthetic audio)
             seg["text"], seg["asr_dropped"] = "", text
             text = f"[dropped: {text}]"
         segs.append(seg)
