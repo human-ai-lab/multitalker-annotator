@@ -107,9 +107,11 @@ PIECE_MIN_S = 0.4       # shorter solo pieces are mostly a breath or a syllable
 
 def solo_regions(segs: list[dict], spk: str, margin: float = SOLO_MARGIN_S) -> list[tuple[float, float]]:
     """Stretches of `spk`'s unflagged VAD segments where nobody else is speaking (margin kept on both sides of every other
-    speaker's segment, flagged or not: a flagged segment may be bleed, but it may also be someone talking)."""
+    speaker's segment). A segment flagged crosstalk_suspect is not "somebody else talking": it is probably `spk`'s own voice
+    reaching that person's mic, so it neither is enrollment for them nor shrinks `spk`'s solo speech. Each speaker has their own
+    track, so without this a pair of mirrored flags would leave neither of them any enrollment."""
     blocked: list[list[float]] = []
-    for g in sorted((g for g in segs if g["speaker_id"] != spk), key=lambda g: g["start"]):
+    for g in sorted((g for g in segs if g["speaker_id"] != spk and (g.get("vad") or {}).get("flag") != FLAG), key=lambda g: g["start"]):
         a, b = g["start"] - margin, g["end"] + margin
         if blocked and a <= blocked[-1][1]:
             blocked[-1][1] = max(blocked[-1][1], b)

@@ -37,10 +37,14 @@ def test_solo_regions_merge_overlapping_blockers_and_drop_crumbs():
     assert D.solo_regions([seg("a", 0, 1.0), seg("b", 0.6, 3)], "a") == []     # 0.3 s left before b
 
 
-def test_solo_regions_skip_flagged_speech_but_a_flagged_other_still_blocks():
-    segs = [seg("a", 0, 5, flag=D.FLAG), seg("a", 6, 9), seg("b", 7, 7.5, flag=D.FLAG)]
+def test_solo_regions_skip_flagged_speech_and_a_flagged_other_does_not_block():
+    segs = [seg("a", 0, 5, flag=D.FLAG), seg("a", 6, 9), seg("b", 7, 7.5, flag=D.FLAG), seg("b", 8.5, 8.8)]
     out = D.solo_regions(segs, "a")
-    assert out == [(6, pytest.approx(6.7)), (pytest.approx(7.8), 9)]      # a's flagged 0-5 is not enrollment, b's flagged 7-7.5 is a gap
+    # a's flagged 0-5 is not enrollment; b's flagged 7-7.5 is bleed of a, so it is no gap; b's clean 8.5-8.8 still cuts 8.2-9.1
+    assert out == [(6, pytest.approx(8.2))]
+    # and the same rule the other way round: a's flagged 0-5 does not block b
+    assert D.solo_regions([seg("a", 0, 5, flag=D.FLAG), seg("b", 1, 4)], "b") == [(1, 4)]
+    assert D.solo_regions([seg("a", 0, 5), seg("b", 1, 4, flag=D.FLAG)], "a") == [(0, 5)]
 
 
 def test_enrollment_clip_takes_the_longest_pieces_up_to_the_cap_in_time_order():

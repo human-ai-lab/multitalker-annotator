@@ -284,8 +284,8 @@ state in the browser is kept per annotator and role.
 **Haas first draft (`--engine haas`).** [Haas-ja-v1.5](https://github.com/third-intelligence/Haas-ASR) is a Japanese-only
 model with a focus mode: given a short clip of one person alone, it follows that voice in noisy or overlapping speech. Each
 iPad's close-talk mic also hears the other person, and a plain model writes that down as if the wearer said it. Here each speaker's
-voiceprint is made from up to 30 s of the stretches of `vad.json` where nobody else is speaking (0.3 s margin; flagged segments are
-not used), cut from that speaker's own aligned track, and every turn of that speaker is transcribed with it. The annotator then checks
+voiceprint is made from up to 30 s of the stretches of `vad.json` where nobody else is speaking (0.3 s margin around the other speaker's segments; a segment flagged
+`crosstalk_suspect` is the other voice reaching that mic, so it is not enrollment for its own track and does not block the other speaker), cut from that speaker's own aligned track, and every turn of that speaker is transcribed with it. The annotator then checks
 the draft instead of typing it. A speaker with less than 3 s of such speech is transcribed without focus, with a warning
 (`--no-focus` turns focus off for everyone). On synthetic two-voice speech where the other voice reached the mic at the same level (0 dB), the plain model wrote the other person's sentence for the wearer's turn, and focus wrote the wearer's own words; on clean speech the two are identical. A turn made only of the other person's voice (the VAD firing on crosstalk, usually flagged `crosstalk_suspect`) came out empty with focus even at 0 dB, while the plain model wrote the other person's sentences. All of this was measured on synthetic text-to-speech audio; real iPad recordings are not measured yet, and Haas itself does not promise that other voices are fully excluded, so still delete turns that are not the wearer's.
 
