@@ -280,7 +280,7 @@ the draft instead of typing it. A speaker with less than 3 s of such speech is t
   uv pip install -p ../Haas-ASR/.venv -r requirements.txt soxr
   ../Haas-ASR/.venv/bin/python -m tools.asr_draft recordings/<session> --pilot PILOT --pilot-id P1 --engine haas
   ```
-  That line only adds packages (fastapi, uvicorn, fugashi and the like): none of the 215 versions locked by Haas changed when I checked. `uv sync` in `../Haas-ASR` removes them again, so run the second line again after any `uv sync`.
+  That line only adds packages (fastapi, uvicorn, fugashi and the like); with haas-asr 1.5.0 it changed no version that `uv sync` had installed. `uv sync` in `../Haas-ASR` removes them again, so run the second line again after any `uv sync`.
 - **Style.** `--haas-mode verbatim` (default) keeps fillers and restarts, so the annotator can wrap them in `(F …)`; `intended` drops them.
   Haas gets only the filter's speaking-rate rule (Japanese faster than 14 characters per second is blanked and kept under `asr_dropped`), not the video-outro phrase rules, which are about Whisper (`filter: v2-rate` in `draft.json`): on silence, noise and crosstalk-only clips it wrote nothing, but only synthetic audio was tried.
 - **Long turns.** A turn over 30 s is cut at its quietest points by Haas itself, and every piece gets the voiceprint.
