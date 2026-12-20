@@ -132,8 +132,13 @@ replace it). Auto-segment then fills in the text, with the yomigana and romaji d
 the ones it was made for: if you re-segmented in between, nothing stale is filled in. Each such segment shows **⚠ ASR text: check**, and
 the counter says `N ASR text to check` and does not count it as transcribed. Listen, correct the text, then press **R** (or click the
 badge) to mark it checked; a segment you split keeps the mark on both halves. The mark is saved with the transcript, not in the
-table. The session list does not count such a segment as done either. A session needs to be aligned **before** you run `tools.asr_draft`: the text belongs to the timeline it was made on, so after `tools.align` (or running it again) the page does not use the old file and says so (run `tools.asr_draft` again); a file that cannot be read is reported the same way instead of being skipped silently. Several devices need the aligned timeline, and with strong crosstalk `tools.draft_rttm` should have made the segments, or the
-voiceprints of Haas's focus mode can be taken from the wrong stretches (the run says so).
+table. The session list does not count such a segment as done either. A session needs to be aligned **before** you run `tools.asr_draft`: the text belongs to the timeline it was made on, so after `tools.align` (or running it again) the page does not use the old file and says so (run `tools.asr_draft` again); a file that cannot be read is reported the same way instead of being skipped silently. Several devices need the aligned timeline. When Auto-segment would cut at the pauses (no `utterances.tsv` or `draft.rttm`), every
+track also holds the other speakers' bleed as segments of its own, so no one would ever be alone. With `--engine haas` the voiceprints are
+then made from a **level comparison** instead: each track is measured against its own noise floor (so iPads with different gains compare
+fairly), and a stretch counts as one speaker's alone when only their track is within 6 dB of the loudest one: the same per-frame rule as
+`tools.draft_rttm`, which is why running that first changes nothing for the voiceprints. The segments that get transcribed are the same as
+before. Where both voices reach both mics at levels within about 6 dB of each other nobody is alone: that speaker is transcribed without
+focus, and the run says so.
 
 With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
 

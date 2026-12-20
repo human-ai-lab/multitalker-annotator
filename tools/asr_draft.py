@@ -30,8 +30,10 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy.ndimage import median_filter
 
 from tools.common import ROOM_MICS, load_session
+from tools.draft_rttm import frame_energy_db, segments as active_runs
 from tools.pilot import FLAG, device_map, merge_turns, sha1_file
 
 SR = 16000
@@ -133,6 +135,31 @@ def solo_regions(segs: list[dict], spk: str, margin: float = SOLO_MARGIN_S) -> l
         if pos < g["end"]:
             out.append((pos, g["end"]))
     return sorted((a, b) for a, b in out if b - a >= PIECE_MIN_S)
+
+
+LEVEL_SNR_DB = 12.0         # tools.draft_rttm's defaults: a speaker is talking when their channel is this far above its own noise floor ...
+LEVEL_OVERLAP_DB = 6.0      # ... and within this many dB of the loudest channel
+LEVEL_MIN_DUR_S, LEVEL_MIN_GAP_S = 0.25, 0.30
+
+
+def level_segments(paths: dict[str, Path]) -> list[dict]:
+    """Who is talking when, from the levels of the close-talk tracks alone: for every 20 ms frame, the rule of tools.draft_rttm
+    (recorder repo; the copy here must not change). Each channel is normalised by its own noise floor (10th percentile of its levels,
+    so iPads with different gains compare fairly); a speaker counts as talking when well above that floor and within LEVEL_OVERLAP_DB
+    of the loudest channel. Another person's voice reaching this mic is far below the wearer's own in their mic and is rejected; real
+    overlap, and bleed as loud as the wearer's own voice, keep both speakers active, which is what stops either being used for a voiceprint.
+    Returns segments in solo_regions' format. The tracks must be on one timeline (aligned)."""
+    devs = sorted(paths)
+    levels = [frame_energy_db(paths[d], None)[0] for d in devs]
+    n = min(len(e) for e in levels)
+    if n == 0:
+        return []
+    E = np.stack([e[:n] for e in levels])
+    snr = E - np.percentile(E, 10, axis=1, keepdims=True)
+    active = (snr > LEVEL_SNR_DB) & (snr >= snr.max(axis=0, keepdims=True) - LEVEL_OVERLAP_DB)
+    active = median_filter(active.astype(np.uint8), size=(1, 7)) > 0
+    return [{"speaker_id": d, "start": float(s), "end": float(e)}
+            for d, act in zip(devs, active) for s, e in active_runs(act, LEVEL_MIN_DUR_S, LEVEL_MIN_GAP_S)]
 
 
 def enrollment_clip(track: np.ndarray, regions: list[tuple[float, float]], max_s: float = ENROLL_MAX_S) -> np.ndarray:
@@ -268,15 +295,21 @@ def session_main(a) -> None:
     rows = drafted["segments"]
     if not rows:
         sys.exit("No speech was found to draft text for.")
-    if drafted["source"] == "silence" and len({r["device"] for r in rows} - set(ROOM_MICS)) > 1:
-        print("Note: these segments come from pauses in each track, so crosstalk can make the same speech appear on both. Focus mode picks each\n"
-              "speaker's voiceprint from where only they have a segment: with strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances`\n"
-              "(recorder repo) first, which reject crosstalk, and then run this again.")
+    wearers = [d for d in files if d not in ROOM_MICS]      # the close-talk tracks: the ones whose levels can be compared
+    by_level = drafted["source"] == "silence" and len(wearers) > 1
+    focus = a.engine == "haas" and not a.no_focus
+    if by_level and focus:
+        print("Note: these segments come from pauses in each track, so the same speech can appear on both tracks (crosstalk) and no one would\n"
+              "be alone. Voiceprints are made from a level comparison instead (the rule of tools.draft_rttm): only stretches where one speaker's\n"
+              "mic is clearly the loudest count as that speaker's alone. Where voices reach both mics at similar levels nobody is alone, and a\n"
+              "speaker with too little solo speech is transcribed without focus (said below).")
     tracks = {dev: load_16k(files[dev]) for dev in sorted({r["device"] for r in rows})}
     enroll = {}
-    if a.engine == "haas" and not a.no_focus:
+    if focus:
         # a room mic hears everyone: its segments are not "somebody else talking" and must not shrink the speakers' solo speech
         segs = [{"speaker_id": r["device"], "start": r["start"], "end": r["end"]} for r in rows if r["device"] not in ROOM_MICS]
+        if by_level:    # pause-based segments of several speakers: ask the levels who is talking, not the segments (each track has them all)
+            segs = level_segments({d: files[d] for d in wearers})
         enroll = {dev: enrollment_clip(x, solo_regions(segs, dev)) for dev, x in tracks.items() if dev not in ROOM_MICS}
     transcribe, asr_info = make_transcriber(a, enroll)
     out_rows = []

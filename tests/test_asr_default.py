@@ -11,7 +11,8 @@ import soundfile as sf
 
 from tests.conftest import make_session
 from tests.test_asr_draft import SR, TONE, FakeHaas
-from tools import annotate, asr_draft as D
+from tools import annotate, asr_draft as D, draft_rttm
+from tools.utterances import read_rttm
 
 
 def rttm(rows):
@@ -218,6 +219,123 @@ def test_a_room_mic_in_pilot_vad_does_not_block_enrollment(tmp_path, monkeypatch
     assert [c["speaker"] for c in fake.calls] == ["voiceprint@220", None]      # the room mic's own turn: no voiceprint
 
 
+# ---------------- pause-based segments, several speakers: voiceprints from a level comparison ----------------
+# Two iPads, each hearing the other speaker at `bleed_db` below the wearer's own voice. A voice is a burst of a pure tone (spk1 220 Hz,
+# spk2 330 Hz), so FakeHaas's voiceprint says whose voice an enrollment clip holds.
+SPOKEN = {"spk1": [(1, 11), (20, 24), (30, 33)],      # alone 1-11 and 20-24 (14 s); 30-33 is spoken over spk2
+          "spk2": [(13, 17), (26, 34)]}               # alone 13-17, 26-30 and 33-34, minus a 0.3 s margin round spk1's 30-33: 4 + 3.7 + 0.7 s
+SOLO_S = {"spk1": 14.0, "spk2": 8.4}
+
+
+def burst(freq, spans, n, amp=0.1):
+    t = np.arange(n) / SR
+    env = np.zeros(n)
+    for a, b in spans:
+        env[int(a * SR):int(b * SR)] = 1.0
+    env = np.convolve(env, np.hanning(161) / np.hanning(161).sum(), "same")     # 10 ms edges: no clicks
+    return (amp * env * np.sin(2 * np.pi * freq * t)).astype("float32")
+
+
+def make_crosstalk(tmp_path, bleed_db, gains=(1.0, 1.0), amps=(0.1, 0.1), seconds=40, rttm_file=False):
+    """An aligned session with no draft.rttm (so Auto-segment and tools.asr_draft use the pauses), the voices mirrored onto each other's mic."""
+    sdir, base = make_default(tmp_path, seconds=seconds)
+    (base / "draft.rttm").unlink()
+    n, g = int(SR * seconds), 10 ** (bleed_db / 20)
+    v1, v2 = burst(TONE["spk1"], SPOKEN["spk1"], n, amps[0]), burst(TONE["spk2"], SPOKEN["spk2"], n, amps[1])
+    rng = np.random.default_rng(1)
+    for dev, own, other, gain in (("spk1", v1, v2, gains[0]), ("spk2", v2, v1, gains[1])):
+        x = gain * (own + g * other + 0.002 * rng.standard_normal(n).astype("float32"))   # the room noise goes through the same gain
+        sf.write(str(base / f"{dev}.wav"), x.astype("float32"), SR)
+    return sdir, base
+
+
+def focus_of(base):
+    return json.loads((base / "asr_draft.json").read_text(encoding="utf-8"))["asr"]
+
+
+@pytest.mark.parametrize("bleed_db", [-30, -16, -9])
+def test_pause_based_enrollment_uses_only_stretches_where_one_mic_is_clearly_the_loudest(tmp_path, monkeypatch, capsys, bleed_db):
+    fake = FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, bleed_db)
+    run(monkeypatch, sdir, "--engine", "haas")
+    asr = focus_of(base)
+    assert json.loads((base / "asr_draft.json").read_text())["source"]["segments_from"] == "silence"
+    assert asr["focus_by_speaker"] == {"spk1": True, "spk2": True}
+    # each voiceprint is made of the wearer's own voice (220 / 330 Hz) and of nothing else, however much bleed the pauses picked up
+    assert [f for f, _ in fake.embedded] == [220, 330]
+    for (_, seconds), spk in zip(fake.embedded, ("spk1", "spk2")):
+        assert seconds == pytest.approx(SOLO_S[spk], abs=0.5)
+    assert "level comparison" in capsys.readouterr().out
+
+
+def test_bleed_as_loud_as_the_wearers_own_voice_gives_nobody_a_voiceprint(tmp_path, monkeypatch, capsys):
+    # at 0 dB both tracks hold both voices at the same level (here: the same track): no stretch is anyone's alone, and the run says so
+    fake = FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, 0)
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert focus_of(base)["focus_by_speaker"] == {"spk1": False, "spk2": False} and fake.embedded == []
+    assert "Without focus" in capsys.readouterr().out
+
+
+def test_bleed_only_3_db_down_is_still_not_told_apart(tmp_path, monkeypatch):
+    fake = FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, -3)       # within the 6 dB of the loudest channel that counts as talking
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert fake.embedded == [] and focus_of(base)["focus"] is False
+
+
+def test_ipads_with_different_gains_compare_fairly(tmp_path, monkeypatch):
+    fake = FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, -16, gains=(1.0, 0.25))      # spk2's iPad is 12 dB quieter, noise floor and all
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert [f for f, _ in fake.embedded] == [220, 330]
+    assert [round(sec) for _, sec in fake.embedded] == [round(SOLO_S["spk1"]), round(SOLO_S["spk2"])]
+
+
+def test_a_loud_voice_in_the_quiet_speakers_mic_is_not_taken_for_theirs(tmp_path, monkeypatch):
+    # spk2 is 3x louder than spk1, so at -9 dB spk2's voice in spk1's mic is as loud as spk1's own voice. A rule that only asks
+    # "is this speech loud in my mic" would enrol it for spk1; the comparison with spk2's own mic does not.
+    fake = FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, -9, amps=(0.1, 0.3))
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert dict(fake.embedded).keys() == {220, 330} and [f for f, _ in fake.embedded] == [220, 330]
+    assert fake.embedded[0][1] == pytest.approx(SOLO_S["spk1"], abs=0.5)
+
+
+def test_level_segments_say_what_draft_rttm_would_write(tmp_path, monkeypatch):
+    # asr_draft carries its own copy of draft_rttm's per-frame rule (draft_rttm.py is a verbatim copy of the recorder's and must not
+    # be edited here); this keeps the two from drifting apart
+    for bleed_db in (-16, 0):
+        sdir, base = make_crosstalk(tmp_path / str(-bleed_db), bleed_db)
+        mine = D.level_segments({d: base / f"{d}.wav" for d in ("spk1", "spk2")})
+        monkeypatch.setattr(sys, "argv", ["draft_rttm", str(sdir)])
+        draft_rttm.main()
+        theirs = read_rttm(base / "draft.rttm")
+        for spk in ("spk1", "spk2"):
+            got = sorted((g["start"], g["end"]) for g in mine if g["speaker_id"] == spk)
+            want = sorted(theirs.get(spk, []))
+            assert len(got) == len(want) and all(abs(a - c) < 0.002 and abs(b - d) < 0.002 for (a, b), (c, d) in zip(got, want))
+        assert bleed_db == 0 or mine           # the check above is not vacuous
+
+
+def test_the_level_comparison_is_only_for_pause_based_segments_of_several_wearers(tmp_path, monkeypatch):
+    FakeHaas(monkeypatch)
+    sdir, base = make_default(tmp_path)           # draft.rttm exists: its segments already reject crosstalk
+    monkeypatch.setattr(D, "level_segments", lambda paths: pytest.fail("the levels were compared although draft.rttm made the segments"))
+    run(monkeypatch, sdir, "--engine", "haas")
+    # and without focus there is nothing to enrol
+    sdir2, _ = make_crosstalk(tmp_path / "b", -16)
+    run(monkeypatch, sdir2, "--engine", "haas", "--no-focus")
+    # one wearer and a room mic: nobody to compare with
+    sdir3, base3 = make_crosstalk(tmp_path / "c", -16)
+    meta = meta_of(sdir3)
+    del meta["devices"]["spk2"]
+    meta["devices"]["center"] = dict(meta["devices"]["spk1"], wav_file="center.wav")
+    (sdir3 / "session.json").write_text(json.dumps(meta))
+    (base3 / "spk2.wav").rename(base3 / "center.wav")
+    run(monkeypatch, sdir3, "--engine", "haas")
+
+
 # ---------------- the flag survives saves ----------------
 def seg(dev, a, b, text="", **kw):
     return {"id": f"{dev}-{a}", "device": dev, "start": a, "end": b, "text": text, "emotion": "neutral", **kw}
@@ -258,7 +376,7 @@ def test_pause_based_segments_of_several_speakers_come_with_a_crosstalk_note(tmp
     monkeypatch.setattr(annotate, "draft", lambda *a: {"source": "silence", "segments": [
         {"device": "spk1", "start": 1.0, "end": 6.0}, {"device": "spk2", "start": 8.0, "end": 9.0}]})
     run(monkeypatch, sdir, "--engine", "haas")
-    assert "draft_rttm" in capsys.readouterr().out
+    assert "level comparison" in capsys.readouterr().out
     monkeypatch.setattr(annotate, "draft", lambda *a: {"source": "draft.rttm", "segments": [{"device": "spk1", "start": 1.0, "end": 6.0}]})
     run(monkeypatch, sdir, "--engine", "haas")
-    assert "draft_rttm" not in capsys.readouterr().out
+    assert "level comparison" not in capsys.readouterr().out
