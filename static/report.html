@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Progress · Transcribe</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  main.wide { max-width: 1000px; }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .over { color: var(--bad); font-weight: 700; }
+  .done { color: var(--ok); font-weight: 600; }
+  .bar { height: 6px; background: var(--soft); border-radius: 3px; min-width: 80px; }
+  .bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+</style>
+</head><body>
+<main class="wide">
+  <header class="row"><h1 class="grow">Annotation progress</h1><a href="/annotate">‹ Sessions</a></header>
+  <p class="muted" id="note"></p>
+  <div class="card"><table><thead><tr>
+    <th>Annotator</th><th>Recording</th><th>Role</th><th>Due</th><th>Status</th><th>Done</th><th></th><th class="num">Min</th><th>Scheduler</th>
+  </tr></thead><tbody id="rows"></tbody></table>
+  <p id="none" class="muted center" hidden>No assignments.</p></div>
+</main>
+<script>
+const cell = (tr, text, cls) => { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; tr.append(td); return td; };
+(async () => {
+  const r = await fetch("/api/annotate/report");
+  if (!r.ok) { document.getElementById("note").textContent = r.status === 403 ? "Admins only." : "Could not load the report."; return; }
+  const { rows, today } = await r.json();
+  document.getElementById("note").textContent = `Today is ${today}.`;
+  document.getElementById("none").hidden = rows.length > 0;
+  document.getElementById("rows").replaceChildren(...rows.map((x) => {
+    const tr = document.createElement("tr");
+    cell(tr, x.name === x.user ? x.code : `${x.name} (${x.code})`);
+    cell(tr, x.session);
+    cell(tr, [x.role, x.pilot_id].filter(Boolean).join(" "));
+    cell(tr, x.due || "", x.overdue ? "over" : "");
+    cell(tr, x.overdue ? `${x.status} · overdue` : x.status, x.status === "done" ? "done" : x.overdue ? "over" : "");
+    cell(tr, x.segments ? `${x.done} / ${x.segments}` : "", "num");
+    const b = cell(tr, ""); b.innerHTML = '<div class="bar"><i></i></div>';
+    b.querySelector("i").style.width = (x.segments ? Math.round(100 * x.done / x.segments) : 0) + "%";
+    cell(tr, x.minutes ? String(x.minutes) : "", "num");
+    cell(tr, x.conflict ? "refused" : x.reported ? "sent" : "pending");
+    return tr;
+  }));
+})();
+</script>
+</body></html>

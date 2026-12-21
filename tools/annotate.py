@@ -6,7 +6,7 @@ label per segment and the ratings below.
     python -m tools.annotate recordings/<session>     (or the recordings folder, to pick a session)
 
 Opens http://127.0.0.1:8765/annotate on this machine only; it needs no certificate and no iPads.
-Sessions are made by the recorder (github.com/human-ai-lab/multitalker-recorder-annotator); without a path
+Sessions are made by the recorder (github.com/human-ai-lab/multitalker-recorder); without a path
 this looks in ./recordings, then in the recorder's recordings/ folder next to this repo.
 
 Timeline: if the session has been aligned (tools.align) the aligned tracks are used and the transcript
@@ -59,15 +59,19 @@ from urllib.parse import quote
 import numpy as np
 import soundfile as sf
 import uvicorn
-from fastapi import APIRouter, Body, FastAPI, HTTPException
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from scipy.ndimage import median_filter
 
 from tools import fsio
 from tools import pilot as pilot_mod
+from tools import auth as auth_mod
 from tools import reading
-from tools.common import CHIRP_DUR, ROOM_MICS, load_session
+from tools.progress import Progress
+from tools.schedule_meta import schedule_info
+from tools.serve import Directory, Serve
+from tools.common import CHIRP_DUR, ROOM_MICS, load_session, recorder_repo
 from tools.draft_rttm import frame_energy_db, segments
 from tools.utterances import UNLABELED, read_rttm
 
@@ -358,10 +362,11 @@ def parse_transcript(t: dict) -> dict:
     return {"rev": int(t.get("rev", 0)), "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""), "segments": segs}
 
 
-def load_transcript(base: Path) -> dict:
-    """transcript.json as {rev, digest, segments}. No file: a new transcript (rev 0). A file that exists but cannot
-    be read raises fsio.Unreadable: it must never be taken for a new transcript and saved over."""
-    path = base / "transcript.json"
+def load_transcript(base: Path, stem: str = "transcript") -> dict:
+    """<stem>.json (transcript.json; transcript_<annotator>.json on a shared server) as {rev, digest, segments}. No file:
+    a new transcript (rev 0). A file that exists but cannot be read raises fsio.Unreadable: it must never be taken
+    for a new transcript and saved over."""
+    path = base / f"{stem}.json"
     t = fsio.read_doc(path, RECOVER_HINT)
     if t is None:
         return {"rev": 0, "digest": "", "writer": "", "segments": []}
@@ -420,7 +425,7 @@ def _table(segs: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
+def save_transcript(sdir: Path, meta: dict, body: dict, stem: str = "transcript", annotator: str = "") -> int:
     """Write transcript.tsv, then transcript.json. The JSON's rev is the commit, so whatever fails the page's retry
     (same rev) is accepted; and a retry of a save that did go through (response lost) is recognised by its digest.
 
@@ -451,7 +456,7 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
     sent = [norm(r, True) for r in raw]
     with _save_lock:
         try:
-            stored = load_transcript(base)
+            stored = load_transcript(base, stem)
         except fsio.Unreadable as e:
             raise HTTPException(409, str(e))
         sent_devs = {g["device"] for g in sent}
@@ -462,49 +467,78 @@ def save_transcript(sdir: Path, meta: dict, body: dict) -> int:
         rev = stored["rev"]
         if body.get("rev") != rev:
             if body.get("rev") == rev - 1 and stored["digest"] == digest:
-                _rewrite_table(base, segs)   # this very save, retried after its answer was lost: nothing to redo but the table
+                _rewrite_table(base, segs, stem)   # this very save, retried after its answer was lost: nothing to redo but the table
                 return rev
             if not (body.get("rev") == rev - 1 and writer and stored["writer"] == writer):
                 raise HTTPException(409, "transcript changed elsewhere")  # another window saved in between: don't overwrite it
             # else: the previous revision is this window's own (its answer was lost, and the page has been edited since)
         rev += 1
         doc = {"version": 1, "session_id": meta.get("session_id", sdir.name), "timeline": tl, "rev": rev, "digest": digest, "writer": writer,
-               "saved_at": datetime.now().isoformat(timespec="seconds"), "segments": segs}
-        _rewrite_table(base, segs)
-        fsio.write_atomic(base / "transcript.json", json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_transcript)
+               **({"annotator": annotator} if annotator else {}), "saved_at": datetime.now().isoformat(timespec="seconds"), "segments": segs}
+        _rewrite_table(base, segs, stem)
+        fsio.write_atomic(base / f"{stem}.json", json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_transcript)
     return rev
 
 
-def _rewrite_table(base: Path, segs: list[dict]) -> None:
-    fsio.write_atomic(base / "transcript.tsv", _table(segs))
+def _rewrite_table(base: Path, segs: list[dict], stem: str = "transcript") -> None:
+    fsio.write_atomic(base / f"{stem}.tsv", _table(segs))
 
 
 # ---------------- HTTP ----------------
-def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRouter:
-    """`pilot` (tools.pilot.Pilot) switches the page to the pilot's three tasks; `overlap` is corpus.overlap."""
+def _mine(serve: Serve, user, sid: str) -> tuple[dict | None, dict | None]:
+    a = serve.assignment(user, sid)
+    return a, (serve.progress.get(a["id"]) if a and serve.progress else None)
+
+
+def _assign_row(a: dict | None, progress: dict | None = None) -> dict | None:
+    """What the page shows of an assignment (id, role, due date, tasks, status), never the other annotator's."""
+    return {**{k: a.get(k) for k in ("id", "role", "pilot_id", "due", "tasks")}, "status": (progress or {}).get("status", "assigned")} if a else None
+
+
+def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Serve | None = None) -> APIRouter:
+    """`pilot` (tools.pilot.Pilot) switches the page to the pilot's three tasks; `overlap` is corpus.overlap.
+
+    `serve` (tools.serve.Serve) is the shared-server mode: who is asking, and with it which recordings are theirs,
+    which pilot workspace they work in (the fixed `pilot` is then not used) and which files their work goes to."""
     r = APIRouter()
 
-    def find(sid: str) -> tuple[Path, dict]:
+    def me(request: Request):
+        return serve.user(request) if serve else None
+
+    def pilot_of(request: Request, sid: str):
+        """The pilot workspace for this request: the one fixed at startup, or, on a shared server, this user's."""
+        return serve.pilot_for(serve.user(request), sid, rec_dir()) if serve else pilot
+
+    def find(request: Request, sid: str) -> tuple[Path, dict]:
         if pilot and sid != pilot.session:  # the pilot's files belong to one recording; no other may be opened or saved
             raise HTTPException(404)
-        return find_session(rec_dir(), sid)
+        sdir, meta = find_session(rec_dir(), sid)
+        if serve:
+            serve.check(serve.user(request), sdir.name, meta)
+        return sdir, meta
+
+    def stem_of(request: Request) -> str:
+        return serve.stem(serve.user(request)) if serve else "transcript"
 
     @r.get("/annotate")
     def page():
         return FileResponse(STATIC / "annotate.html")
 
     @r.get("/api/annotate/sessions")
-    def sessions():
+    def sessions(request: Request):
         out = []
         root = rec_dir()
+        user, stem = me(request), stem_of(request)
         for sdir in root.iterdir() if root.is_dir() else []:
             if sdir.name.startswith(".") or not (sdir / "session.json").is_file() or (pilot and sdir.name != pilot.session):
                 continue
             try:
                 meta = load_session(sdir)
+                if serve and serve.refusal(user, sdir.name, meta):
+                    continue   # not theirs, or they spoke in it: it is not listed
                 tl, base = timeline(sdir, meta)
                 try:
-                    segs, bad = load_transcript(base)["segments"], False
+                    segs, bad = load_transcript(base, stem)["segments"], False
                 except fsio.Unreadable:
                     segs, bad = [], True   # listed, flagged: it must not look like "not started"
                 dur = max((d["frames"] / d["sample_rate"] for d in meta["devices"].values()
@@ -512,25 +546,28 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
                 out.append({"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
                             "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
                             "tracks": list(track_files(meta, base)),
+                            **({"schedule": schedule_info(meta), "assignment": _assign_row(*_mine(serve, user, sdir.name))} if serve else {}),
                             "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip() and not g.get("asr"))})  # drafted text nobody checked is not done
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # a broken session folder should not hide the others
         return sorted(out, key=lambda s: -s["started_at_ms"])
 
     @r.get("/api/annotate/s/{sid}")
-    def info(sid: str):
-        sdir, meta = find(sid)
+    def info(request: Request, sid: str):
+        sdir, meta = find(request, sid)
+        pilot = pilot_of(request, sdir.name)
         tl, base = timeline(sdir, meta)
         files = track_files(meta, base)
         try:
-            transcript = {"rev": 0, "segments": []} if pilot else load_transcript(base)  # pilot mode has its own working file
+            transcript = {"rev": 0, "segments": []} if pilot else load_transcript(base, stem_of(request))  # pilot mode has its own working file
         except fsio.Unreadable as e:
             raise HTTPException(409, str(e))
         infos = {k: sf.info(str(f)) for k, f in files.items()}
         emo = emotion_ranges(sdir, meta, tl, base, {k: i.duration for k, i in infos.items()})
         url = f"/api/annotate/s/{quote(sid)}"
         faces = face_videos(sdir, tl, base)
-        tracks = [{"device": k, "speaker": speaker_name(meta, k), "duration": i.duration,
+        user = me(request)
+        tracks = [{"device": k, "speaker": serve.label(user, meta, k) if serve else speaker_name(meta, k), "duration": i.duration,
                    "peaks_rate": i.samplerate / max(1, i.samplerate // PEAK_HZ),
                    "audio": f"{url}/audio/{k}", "peaks": f"{url}/peaks/{k}", "emotions": emo.get(k, []),
                    "video": {"url": f"{url}/video/{k}", **{x: faces[k][x] for x in ("offset", "rate", "duration")}}
@@ -541,6 +578,10 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
                "marks": marks(sdir, meta, tl, base, next(iter(files), None)),
                "readings": reading.available(),  # can yomigana be drafted from the text?
                "transcript": transcript}
+        if serve:
+            out["as"] = user.code   # the page sends it back with every write (Serve.bound)
+            out["schedule"] = schedule_info(meta)
+            out["assignment"] = _assign_row(*_mine(serve, user, sdir.name))
         out["hidden"] = {k: n for k in sorted({g["device"] for g in transcript["segments"]} - set(files))
                          if (n := sum(1 for g in transcript["segments"] if g["device"] == k))}  # kept, but not shown: no audio
         if pilot:  # the pilot's own working segments replace the page's transcript; no readings, no emotions
@@ -550,8 +591,8 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
                 raise HTTPException(409, f"No audio for {miss} on this timeline: run `python -m tools.align` again.")
         return out
 
-    def wav(sid: str, name: str) -> Path:
-        sdir, meta = find(sid)
+    def wav(request: Request, sid: str, name: str) -> Path:
+        sdir, meta = find(request, sid)
         base = timeline(sdir, meta)[1]
         if name != "mix_mono" and name not in meta["devices"]:
             raise HTTPException(404)
@@ -561,12 +602,12 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
         return f
 
     @r.get("/api/annotate/s/{sid}/audio/{name}")
-    def audio(sid: str, name: str):
-        return FileResponse(wav(sid, name), media_type="audio/wav")  # supports Range, so seeking is instant
+    def audio(request: Request, sid: str, name: str):
+        return FileResponse(wav(request, sid, name), media_type="audio/wav")  # supports Range, so seeking is instant
 
     @r.get("/api/annotate/s/{sid}/video/{name}")
-    def video(sid: str, name: str):
-        sdir, meta = find(sid)
+    def video(request: Request, sid: str, name: str):
+        sdir, meta = find(request, sid)
         tl, base = timeline(sdir, meta)
         fv = face_videos(sdir, tl, base).get(name)
         if not fv:
@@ -575,12 +616,12 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
         return FileResponse(f, media_type="video/webm" if f.suffix == ".webm" else "video/mp4")  # Range: instant seeks
 
     @r.get("/api/annotate/s/{sid}/peaks/{name}")
-    def peaks_route(sid: str, name: str):
-        return Response(peaks(wav(sid, name)), media_type="application/octet-stream")
+    def peaks_route(request: Request, sid: str, name: str):
+        return Response(peaks(wav(request, sid, name)), media_type="application/octet-stream")
 
     @r.get("/api/annotate/s/{sid}/draft")
-    def draft_route(sid: str, devices: str = ""):
-        sdir, meta = find(sid)
+    def draft_route(request: Request, sid: str, devices: str = ""):
+        sdir, meta = find(request, sid)
         tl, base = timeline(sdir, meta)
         return draft(sdir, meta, tl, base, [d for d in devices.split(",") if d])
 
@@ -595,11 +636,58 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
         return {"romaji": reading.romaji(cut("kana")), "prev_romaji": reading.romaji(cut("prev_kana"))}
 
     @r.put("/api/annotate/s/{sid}/transcript")
-    def save(sid: str, body: dict = Body(...)):
-        sdir, meta = find(sid)
+    def save(request: Request, sid: str, body: dict = Body(...)):
+        sdir, meta = find(request, sid)
+        pilot = pilot_of(request, sdir.name)
+        user = me(request)
+        if serve:
+            serve.bound(request, body)
         if pilot:
-            return {"rev": pilot_mod.save(pilot, meta, body, overlap, track_files(meta, timeline(sdir, meta)[1]))}
-        return {"rev": save_transcript(sdir, meta, body)}
+            rev = pilot_mod.save(pilot, meta, body, overlap, track_files(meta, timeline(sdir, meta)[1]))
+        else:
+            rev = save_transcript(sdir, meta, body, stem_of(request), user.code if user else "")
+        if serve:
+            rows = [g for g in body.get("segments") or [] if isinstance(g, dict)]
+            serve.note(user, sdir.name, segments=len(rows), rev=rev,
+                       done=sum(1 for g in rows if str(g.get("text") or "").strip() and not g.get("asr")))
+        return {"rev": rev}
+
+    if serve:
+        @r.post("/api/annotate/s/{sid}/done")
+        def mark_done(request: Request, sid: str, body: dict = Body(...)):
+            """The annotator says they are finished (or reopens it): the status the scheduler is told."""
+            sdir, meta = find(request, sid)
+            user = serve.user(request)
+            if not serve.assignment(user, sdir.name):
+                raise HTTPException(404, "This recording is not assigned to you.")
+            serve.bound(request, body)
+            on = body.get("done") is True
+            serve.note(user, sdir.name, status="done" if on else "in_progress")
+            return {"done": on}
+
+        @r.get("/api/annotate/report")
+        def report(request: Request):
+            """Who is where with which assignment (admins only): the page behind /annotate/report."""
+            user = serve.user(request)
+            if not user.admin:
+                raise HTTPException(403, "admins only")
+            prog, today = serve.progress.all() if serve.progress else {}, datetime.now().date().isoformat()
+            rows = []
+            for a in serve.dir.assignments:
+                p = prog.get(a["id"], {})
+                status = p.get("status", "assigned")
+                rows.append({"id": a["id"], "session": a["session"], "user": a["user"], "name": serve.dir.name_of(a["user"]),
+                             "code": serve.dir.code_of(a["user"]), "role": a["role"], "pilot_id": a.get("pilot_id"), "due": a.get("due"),
+                             "status": status, "segments": p.get("segments", 0), "done": p.get("done", 0), "minutes": p.get("minutes", 0),
+                             "overdue": bool(a.get("due") and a["due"] < today and status != "done"),
+                             "reported": bool(p.get("sent") and p["sent"] >= p.get("updated", 0)), "conflict": bool(p.get("conflict"))})
+            return {"today": today, "rows": sorted(rows, key=lambda x: (x["status"] == "done", x["due"] or "9999", x["session"]))}
+
+        @r.get("/annotate/report")
+        def report_page(request: Request):
+            if not serve.user(request).admin:
+                raise HTTPException(403, "admins only")
+            return FileResponse(STATIC / "report.html")
 
     return r
 
@@ -607,7 +695,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None) -> APIRou
 def default_recordings() -> Path:
     """recordings/ here, else the recorder repo's recordings/ next to this one (the usual layout), else recordings/."""
     here = Path(__file__).parent.parent
-    for c in (here / "recordings", here.parent / "multitalker-recorder-annotator" / "recordings"):
+    for c in (here / "recordings", recorder_repo() / "recordings"):
         if c.is_dir():
             return c
     return here / "recordings"
@@ -617,11 +705,24 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Transcribe a session in the browser.")
     ap.add_argument("path", type=Path, nargs="?", default=default_recordings(),
                     help="a session folder, or the folder that holds the sessions "
-                         "(default: ./recordings, else ../multitalker-recorder-annotator/recordings)")
+                         "(default: ./recordings, else recordings/ of the recorder checkout next to this repo)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-open", action="store_true", help="don't open the browser")
     ap.add_argument("--recover", action="store_true",
                     help="restore the newest readable backup of an unreadable transcript.json (in pilot mode, work_<annotator>.json) and exit")
+    sv = ap.add_argument_group("shared server (accounts; see tools/serve.py)")
+    sv.add_argument("--serve", action="store_true",
+                    help="serve several annotators: every request needs a signed-in user, work is kept per annotator, "
+                         "and a recording is opened only by the people it is assigned to (and never by one who spoke in it)")
+    sv.add_argument("--host", default="127.0.0.1", help="address to bind (default 127.0.0.1; a shared server uses a LAN address behind TLS)")
+    sv.add_argument("--auth", metavar="BACKEND", help="login backend with --serve. 'accounts': email + password accounts made with "
+                                                       "python -m tools.accounts, with a reset link by email. dev:<id>[:admin] skips the login "
+                                                       "(for trying it by hand, offline; loopback only, and the id is the scheduler user id the person would have)")
+    sv.add_argument("--state", type=Path, metavar="DIR", help="where accounts.json and smtp.json are (default ./.annotator; git-ignored)")
+    sv.add_argument("--public-url", default="", metavar="URL", help="the address people open, for the link in the password-reset email (https://...)")
+    sv.add_argument("--ssl-certfile", type=Path); sv.add_argument("--ssl-keyfile", type=Path)
+    sv.add_argument("--behind-proxy", action="store_true", help="a reverse proxy (Caddy, nginx) provides HTTPS in front of this server")
+    sv.add_argument("--assignments", type=Path, metavar="FILE", help="users and annotation assignments as JSON, instead of the scheduler (see tools/serve.py)")
     g = ap.add_argument_group("pilot mode (segmentation review, transcription, qa; see tools/pilot.py)")
     g.add_argument("--pilot", type=Path, metavar="DIR", help="the pilot folder (holds timelog.csv and one folder per session)")
     g.add_argument("--pilot-id", metavar="Pn", help="this session's id in the pilot: its folder name and timelog id")
@@ -649,6 +750,10 @@ def main() -> None:
         print(fsio.recover(target, pilot_mod.parse_work if (args.pilot or args.pilot_id or args.annotator) else parse_transcript))
         return
 
+    if args.serve:
+        return serve_main(args, path, is_session, rec)
+    if args.auth or args.assignments or args.host != "127.0.0.1":
+        raise SystemExit("--auth, --assignments and --host belong to --serve; without it the page is for this machine only.")
     pilot = overlap = None
     if args.pilot or args.pilot_id or args.annotator:
         if not (args.pilot and args.pilot_id and args.annotator and is_session):
@@ -689,6 +794,94 @@ def main() -> None:
     if not args.no_open:
         threading.Timer(0.8, webbrowser.open, [url]).start()
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+
+
+def make_serve_app(rec: Path, serve: Serve, overlap=None, validate=None) -> FastAPI:
+    """The shared-server app: the login gate in front of the annotator's routes (and the pilot's, when there is a pilot folder)."""
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def no_cache(request, call_next):
+        resp = await call_next(request)
+        resp.headers["Cache-Control"] = "no-store" if request.url.path.startswith(("/api/", "/auth/")) else "no-cache"
+        return resp
+
+    auth_mod.install(app, serve.auth)   # added last, so it runs first: nothing below is reached without a user
+
+    @app.get("/")
+    def index():
+        return RedirectResponse("/annotate")
+
+    app.include_router(make_router(lambda: rec, None, overlap, serve))
+    if serve.pilot_dir:
+        def resolve(request: Request, sid: str):
+            sdir, meta = find_session(rec, sid)
+            user = serve.user(request)
+            serve.check(user, sdir.name, meta)
+            return serve.pilot_for(user, sdir.name, rec)
+        def after_log(request: Request, sid: str, minutes: float):
+            serve.note(serve.user(request), sid, minutes=minutes)
+        app.include_router(pilot_mod.make_router(None, validate, overlap, resolve, after_log, serve.bound))
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    return app
+
+
+def serve_main(args, path: Path, is_session: bool, rec: Path) -> None:
+    """The shared-server launcher: one process, many annotators (see tools/serve.py for the rules)."""
+    if is_session:
+        raise SystemExit("--serve takes the recordings folder, not one session: annotators pick from the sessions assigned to them.")
+    if args.pilot_id or args.annotator or args.second:
+        raise SystemExit("--pilot-id, --annotator and --second come from each user's assignment with --serve.")
+    if not args.auth:
+        raise SystemExit("--serve needs --auth (dev:<id>[:admin] to try it by hand and offline).")
+    state = (args.state or Path(".annotator")).resolve()
+    tls = bool(args.ssl_certfile and args.ssl_keyfile)
+    if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
+        raise SystemExit("--ssl-certfile and --ssl-keyfile go together.")
+    if args.public_url and not args.public_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        raise SystemExit("--public-url must be https:// (the reset link carries a secret).")
+    client = None
+    if args.auth == "scheduler":   # sign-in, assignments and names from the scheduler; no --assignments file
+        from tools import schedule_client as sc
+        from tools.login import SchedulerAuth
+        if args.assignments:
+            raise SystemExit("--auth scheduler takes the assignments from the scheduler: drop --assignments.")
+        if not args.public_url:
+            raise SystemExit("--auth scheduler needs --public-url: the scheduler sends people back to it.")
+        if args.host not in auth_mod.LOOPBACK and not (tls or args.behind_proxy):
+            raise SystemExit(f"--auth scheduler on {args.host} needs HTTPS: --ssl-certfile/--ssl-keyfile, or --behind-proxy.")
+        settings = sc.load_settings(state)
+        if not settings:
+            raise SystemExit(f"No scheduler settings: set ANNOTATOR_SCHEDULE_URL, ANNOTATOR_API_TOKEN and ANNOTATOR_AUTH_SECRET, or write {state / 'scheduler.json'}.\n"
+                             "  To try it without the real scheduler: python -m tools.stub_scheduler --data stub.json --public-url <this server's address>")
+        client = sc.Client(sc.urllib_transport(settings))
+        directory = sc.SchedulerDirectory(client, rec, state)
+        if directory.error:
+            print(f"  Scheduler not reachable yet ({directory.error}): using the last answer, if any.")
+        auth = SchedulerAuth(settings, args.public_url)
+    else:
+        directory = Directory.load(args.assignments.resolve() if args.assignments else None)
+        auth = auth_mod.parse_auth(args.auth, args.host, directory, state, args.public_url, tls or args.behind_proxy)
+    pilot_dir = args.pilot.resolve() if args.pilot else None
+    overlap = validate = None
+    if pilot_dir:
+        if not (args.assignments or client):
+            raise SystemExit("--serve --pilot needs assignments (--assignments, or the scheduler's): they say who works on which pilot session, as primary or second.")
+        overlap, validate = pilot_mod.import_corpus(args.corpus)
+    progress = Progress(state, client)   # always kept here; sent to the scheduler when there is one
+    serve = Serve(auth, directory, pilot_dir, progress)
+    app = make_serve_app(rec, serve, overlap, validate)
+    progress.start()
+
+    shown = "localhost" if args.host in auth_mod.LOOPBACK else args.host
+    print(f"\n  Shared annotator: http{'s' if tls else ''}://{shown}:{args.port}/annotate\n"
+          + (f"  DEV LOGIN: every request is {auth.user.id!r} ({auth.user.role}); nothing here is a real login.\n" if getattr(auth, "user", None) else "")
+          + "  (Ctrl+C to stop)\n")
+    if not args.no_open and args.host in auth_mod.LOOPBACK:
+        threading.Timer(0.8, webbrowser.open, [f"http://127.0.0.1:{args.port}/annotate"]).start()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning",
+                **({"ssl_certfile": str(args.ssl_certfile), "ssl_keyfile": str(args.ssl_keyfile)} if tls else {}),
+                **({"proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"} if args.behind_proxy else {}))
 
 
 if __name__ == "__main__":

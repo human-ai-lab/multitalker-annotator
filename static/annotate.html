@@ -5,6 +5,8 @@
 <link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/static/annotate.css">
 </head><body class="an">
 <div id="msgs"></div>
+<!-- shared server only (tools/auth.py): who is signed in; a dev login says so -->
+<div id="who" class="an-whobar" hidden></div>
 
 <!-- session list (no ?s= in the address) -->
 <main id="picker" hidden>
@@ -19,8 +21,10 @@
     <a class="an-back" href="/annotate">‹ Sessions</a>
     <h1 id="title"></h1>
     <span id="progress" class="muted"></span>
+    <span id="sched" class="muted"></span>
     <span class="grow"></span>
     <span id="saveState" class="muted"></span>
+    <button class="ghost small" id="doneBtn" hidden title="Tell the scheduler you have finished this recording">Mark done</button>
     <button class="ghost small" id="keysBtn">Shortcuts</button>
   </header>
   <div id="banner" class="banner" hidden></div>

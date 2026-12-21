@@ -183,6 +183,57 @@ function readTheme() {
   css.dark = matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
+// ---------------- shared server: who is signed in, what is scheduled and assigned (absent on a local run) ----------------
+const schedText = (sc) => sc ? [sc.team, sc.session_number != null ? `#${sc.session_number}` : ""].filter(Boolean).join(" ") : "";
+const assignText = (a) => a ? [a.role, a.pilot_id, a.due ? `due ${a.due}` : ""].filter(Boolean).join(" ") : "";
+
+async function showWho() {
+  const r = await fetch("/auth/me").catch(() => null);
+  if (!r || !r.ok) return;   // a local run has no login
+  const u = await r.json();
+  const bar = $("who");
+  bar.replaceChildren();
+  if (u.dev) {
+    const d = document.createElement("span");
+    d.className = "dev";
+    d.textContent = "DEV LOGIN";
+    d.title = "No real authentication: every request is this user. Only for trying the tool by hand.";
+    bar.append(d);
+  }
+  const t = document.createElement("span");
+  t.textContent = `${u.name}${u.name !== u.id ? ` (${u.id})` : ""} · ${u.role}`;
+  bar.append(t);
+  if (u.role === "admin") {
+    const l = document.createElement("a");
+    l.href = "/annotate/report";
+    l.textContent = "Progress";
+    bar.append(l);
+  }
+  if (u.logout) {   // a real login (not the dev bypass): the way out
+    const b = document.createElement("button");
+    b.className = "ghost small";
+    b.textContent = "Sign out";
+    b.onclick = async () => { await fetch("/auth/logout", { method: "POST", headers: JSON_HEADERS, body: "{}" }); location.href = "/auth/login"; };
+    bar.append(b);
+  }
+  bar.hidden = false;
+}
+
+// "Mark done": the annotator's own statement that this assignment is finished (shared server, when it is assigned to them)
+let isDone = false;
+function doneInit() {
+  const b = $("doneBtn");
+  b.hidden = !info.assignment;
+  isDone = info.assignment?.status === "done";
+  b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
+  b.onclick = async () => {
+    const r = await fetch(api("/done"), { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ done: !isDone, as: info.as }) });
+    if (!r.ok) return toast("Could not tell the server", "err", 4000);
+    isDone = (await r.json()).done;
+    b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
+  };
+}
+
 // ---------------- session list ----------------
 async function showPicker(error) {
   $("picker").hidden = false;
@@ -197,7 +248,7 @@ async function showPicker(error) {
     a.querySelector("b").textContent = s.name;
     const when = s.started_at_ms ? new Date(s.started_at_ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
     a.querySelector(".muted").textContent = [when, s.duration != null ? fmt(s.duration, 0) : "", s.tracks.join(", "),
-      s.timeline === "aligned" ? "aligned" : ""].filter(Boolean).join(" · ");
+      s.timeline === "aligned" ? "aligned" : "", schedText(s.schedule), assignText(s.assignment)].filter(Boolean).join(" · ");
     const flag = a.querySelector(".flag");
     flag.textContent = s.unreadable ? "transcript unreadable" : s.segments ? `${s.done} / ${s.segments}` : "not started";
     flag.classList.toggle("ok", !s.unreadable && s.segments > 0 && s.done === s.segments);
@@ -215,6 +266,8 @@ async function openSession() {
   info = await r.json();
   document.title = `${info.name} · Transcribe`;
   $("title").textContent = info.name;
+  $("sched").textContent = [schedText(info.schedule), assignText(info.assignment)].filter(Boolean).join(" · ");
+  doneInit();
   $("editor").hidden = false;
   readTheme();
 
@@ -1406,10 +1459,11 @@ async function save() {
   dirty = false;
   let failed = false;
   try {
-    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs }) });
+    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs, as: info.as }) });
     if (r.status === 409) {
+      const why = (await r.json().catch(() => ({}))).detail;   // `as`: the page was opened as someone else than the one signed in now
       conflict = dirty = true;
-      banner("This transcript was changed in another window. Reload this page to continue; what you changed here " +
+      banner(why?.reason === "other_user" ? why.message : "This transcript was changed in another window. Reload this page to continue; what you changed here " +
         "since the last save is not saved.");
       saveState("Not saved", true);
     } else if (!r.ok) {
@@ -1585,7 +1639,7 @@ async function sendBlocks() {
       const b = blocks[0], ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 8000);
       let status = 0;
       try {
-        status = (await fetch("/api/pilot/timelog", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(b), signal: ctl.signal })).status;
+        status = (await fetch(`/api/pilot/s/${encodeURIComponent(sid)}/timelog`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ ...b, as: info.as }), signal: ctl.signal })).status;
       } catch { /* offline or slow: kept, tried again at the next stop or page load */ }
       clearTimeout(t);
       if (status === 400) toast(`The ${b.minutes} min ${TASK_LABEL[b.task] || b.task} block was refused by the server and is dropped. Note it by hand in timelog.csv.`, "err", 12000);
@@ -1692,7 +1746,7 @@ async function runQa() {
   if (!saved) { panel.textContent = "Not saved yet, so nothing was checked (see the save state above). Run the checks again once it says Saved."; return; }
   let issues;
   try {
-    const r = await fetch("/api/pilot/qa"), j = await r.json().catch(() => ({}));
+    const r = await fetch(`/api/pilot/s/${encodeURIComponent(sid)}/qa`), j = await r.json().catch(() => ({}));
     if (!r.ok || !Array.isArray(j.issues)) throw new Error(typeof j.detail === "string" ? j.detail : `HTTP ${r.status}`);
     issues = j.issues;
   } catch (e) {
@@ -1718,4 +1772,5 @@ async function runQa() {
   }));
 }
 
+showWho();
 if (sid) openSession(); else showPicker();
