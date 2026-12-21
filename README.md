@@ -6,7 +6,7 @@ ratings. It also has a pilot mode with three annotation tasks for the HAI001 pil
 own laptop; nothing is uploaded.
 
 It works on the sessions made by the recorder,
-[human-ai-lab/multitalker-recorder-annotator](https://github.com/human-ai-lab/multitalker-recorder-annotator)
+[human-ai-lab/multitalker-recorder](https://github.com/human-ai-lab/multitalker-recorder)
 (several iPads recorded at once, aligned to the sample). Keep the recorder next to this repo, or pass the
 session folder explicitly.
 
@@ -14,7 +14,7 @@ session folder explicitly.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m tools.annotate ../multitalker-recorder-annotator/recordings/<session>
+.venv/bin/python -m tools.annotate ../multitalker-recorder/recordings/<session>
 ```
 
 Python 3 (developed with 3.14). No certificate, no iPads and no recording server are needed.
@@ -22,7 +22,7 @@ Python 3 (developed with 3.14). No certificate, no iPads and no recording server
 Optional: `ffmpeg` (`brew install ffmpeg`) lets the page make a quickly seekable copy of a session's face video.
 
 In the commands below, `recordings/<session>` is a session folder made by the recorder. From this repo that is
-`../multitalker-recorder-annotator/recordings/<session>` (or any other path you give); `recordings/` here is only
+`../multitalker-recorder/recordings/<session>` (or any other path you give); `recordings/` here is only
 used when you pass no path at all and this repo has such a folder.
 
 > **Moved:** the recorder's server used to serve this page at `https://<laptop-ip>:8443/annotate`. That route is
@@ -31,10 +31,10 @@ used when you pass no path at all and this repo has such a folder.
 ## Before you annotate a session
 
 Aligning and the speech drafts belong to the recording side. Run them **in the recorder repo**
-(`../multitalker-recorder-annotator`), then point the annotator at the session:
+(`../multitalker-recorder`), then point the annotator at the session:
 
 ```bash
-cd ../multitalker-recorder-annotator
+cd ../multitalker-recorder
 .venv/bin/python -m tools.align      recordings/<session>   # align tracks, correct clock drift
 .venv/bin/python -m tools.draft_rttm recordings/<session>   # draft speech + overlap regions
 .venv/bin/python -m tools.utterances recordings/<session>   # attach emotion taps to speech segments (optional)
@@ -71,7 +71,7 @@ running until you press Ctrl+C. It runs on the laptop only and needs no certific
 
 For a session with several devices, align it first (in the recorder repo, see above) so that every speaker is on
 the same timeline and Auto-segment can tell the speakers apart. Without a path the command looks in `./recordings`,
-then in `../multitalker-recorder-annotator/recordings`.
+then in `../multitalker-recorder/recordings`.
 
 The よみ and romaji drafts need the `fugashi` and `unidic-lite` packages (about 250 MB). They are in
 `requirements.txt`; if your `.venv` is older than this page, run `.venv/bin/pip install -r requirements.txt`
@@ -237,7 +237,7 @@ To see the drafted よみ and romaji for a sentence without opening the page:
 
 All fixtures are synthetic (tiny generated WAVs and hand-written JSON). Pilot tests use a stand-in with the logic of
 HAI001's `corpus.overlap`; a few tests also run against the real `../HAI001-dataset` and against the recorder
-(`../multitalker-recorder-annotator`, or `RECORDER_REPO=...`) when they are checked out, and are skipped otherwise.
+(`../multitalker-recorder`, or `RECORDER_REPO=...`) when they are checked out, and are skipped otherwise.
 The recorder tests check that the files copied here (`emotions.js`, `draft_rttm.py`, `utterances.py`) are identical to
 the recorder's and that the recorder still writes what this tool reads.
 
@@ -337,6 +337,69 @@ Known limits: `segments` in `final.json` are the turns. A HAI001 `corpus` that d
 overlap statistics, VAD recall and agreement count the gaps inside a turn as speech. QA on the page checks the flags
 against `speech` and does not show them, with either corpus version. `language` is always `ja` with no spans.
 
+## Shared server (several annotators, accounts)
+
+Without `--serve` the page is for one person on this machine (127.0.0.1, no login) and nothing below applies.
+With `--serve` one process serves the whole `recordings/` folder to several annotators. Every request must come from a
+signed-in user; each annotator's work is kept apart; and a recording is opened only by the people it is assigned to
+and never by anyone who **spoke in it** (the recorder's `schedule.participants`, or any device's `speaker_id`; HAI001's rule:
+never assign an annotator to a recording they spoke in). That is checked on every request, audio included.
+
+```bash
+.venv/bin/python -m tools.annotate ../multitalker-recorder/recordings --serve --auth dev:alice --assignments assignments.json
+```
+
+**Login bypass for trying it by hand and offline.** `--auth dev:<id>[:admin]` makes every request that one user, with no
+scheduler, network or secret. `<id>` is the scheduler user id the person would have (it is what the conflict-of-interest check
+compares with the recordings' speakers), so you can try the rules by giving yourself the id of a speaker. It refuses any
+`--host` other than 127.0.0.1, ::1 or localhost, and the page shows a DEV LOGIN badge. Without `--assignments`
+you see every recording you did not speak in.
+
+**Email and password accounts** (`--auth accounts`, a real login; `dev:` is only for trying it):
+
+```bash
+python -m tools.accounts add chie@example.org --name Chie --code r1 [--role admin] [--id <scheduler user id>]
+#   Temporary password (shown once; they must change it at first sign-in): xxxx
+python -m tools.accounts list | passwd EMAIL | remove EMAIL      # --state DIR for another state folder (default ./.annotator)
+.venv/bin/python -m tools.annotate ../multitalker-recorder/recordings --serve --auth accounts \
+    --assignments assignments.json --public-url https://annotate.lab.example --behind-proxy --host 0.0.0.0
+```
+
+- Passwords are kept only as scrypt hashes in `.annotator/accounts.json` (mode 600, git-ignored); at least 10 characters. A temporary password only lets the
+  person change it. The account's `id` is what `session.json` calls the speaker (default: the code), so the conflict-of-interest rule can match them.
+- Sessions last 12 hours and end when the server restarts; repeated wrong passwords are slowed down; a wrong password and an unknown email look the same.
+- **Forgotten password.** With SMTP settings and `--public-url`, the sign-in page offers "Forgot your password?": a single-use link valid 30 minutes is emailed to the
+  account's address (it is built from `--public-url`, never from the request), the answer is the same whether or not the address has an account, and using the
+  link ends the person's other sessions. Without SMTP the link is hidden and an admin runs `passwd`. The SMTP settings are never put on a command line or in the repo:
+  environment variables `ANNOTATOR_SMTP_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_FROM`, `_SECURITY` (`starttls` default, `ssl`, `none`), or `.annotator/smtp.json`
+  (`{"host": ..., "port": 587, "user": ..., "password": ..., "from": ..., "security": "starttls"}`, which must be chmod 600).
+- On a network address it refuses to start without HTTPS: `--ssl-certfile/--ssl-keyfile`, or `--behind-proxy` when a reverse proxy provides it.
+
+The scheduler login (Google, through the scheduler app) is a later `--auth` backend behind the same interface.
+
+**Assignments file** (`--assignments`; the offline stand-in for the scheduler's assignment API):
+
+```json
+{"show_names": "admin",
+ "users": {"cm3x9k2a0000": {"name": "Chie", "code": "r1"}},
+ "assignments": [
+   {"id": "a1", "session": "20261221_070000_Blue_02_x", "user": "cm3x9k2a0000", "role": "primary", "pilot_id": "P1", "due": "2026-12-31"},
+   {"id": "a2", "session": "20261221_070000_Blue_02_x", "user": "u-other", "role": "second", "pilot_id": "P1"}]}
+```
+
+- `code` is the annotator id in file names and `timelog.csv` (`r1`, `r2`; letters, digits, `-`, `_`, at most 32). It defaults to the user id.
+- With assignments, an annotator sees only their own recordings; an admin sees all. A recording that is not yours answers 404.
+- An assignment with `pilot_id` is pilot mode for that user (`--pilot DIR` is then required): `PILOT/<id>/work_<code>.json`,
+  `final.json` for the primary and `final_b.json` for the second. The same person cannot be both, and the second never sees the primary's work.
+  An assignment without it is the default page.
+- Default-page text is saved as `transcript_<code>.json/.tsv` (with `"annotator"`), one pair per annotator, so two people on one recording never collide.
+  The `speaker` column keeps the speaker **id**; real names are never written to files.
+- `show_names`: who sees participants' real names on the page: `"admin"` (default) or `"all"`; everyone else sees the device label.
+
+**Network use.** Put it behind TLS (a reverse proxy such as Caddy or nginx) and bind a LAN address with `--host`. Writes need a JSON body and,
+when the browser sends an `Origin`, one that matches the host (so a page on another site cannot save into your session). Browsers: Chrome,
+Edge or Firefox are the ones to use; check audio playback on Safari before relying on it.
+
 ## Project layout
 
 ```
@@ -347,7 +410,13 @@ tools/asr_draft.py    ASR first draft for pilot mode and for the default page (f
 tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
 tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
 tools/fsio.py         atomic writes, backups, unreadable-vs-new, --recover
-tools/common.py       session.json loader
+tools/common.py       session.json loader, where the recorder checkout is
+tools/serve.py        shared server rules: assignments, who may open what, per-annotator workspaces
+tools/auth.py         shared server login gate, the dev bypass, and the cross-site write check
+tools/accounts.py     email + password accounts (python -m tools.accounts), reset tokens
+tools/login.py        the accounts login: sessions, sign-in page routes, throttling, emailed reset
+tools/mailer.py       SMTP settings (env or .annotator/smtp.json) and the one mail it sends
+tools/schedule_meta.py  the recorder scheduler's `schedule` block in session.json; who spoke in a recording
 tests/                pytest suite (synthetic fixtures; recorder and HAI001 checks skip when absent)
 static/               annotate.html / .js / .css; emotions.js and app.css are copies of the recorder's
 docs/                 screenshots used in this README

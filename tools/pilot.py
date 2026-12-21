@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 
 from tools import fsio
 
@@ -700,15 +700,25 @@ def log_time(p: Pilot, body: dict) -> dict:
     return {"logged": minutes}
 
 
-def make_router(p: Pilot, validate, overlap=None) -> APIRouter:
+def make_router(p: Pilot | None, validate, overlap=None, resolve=None) -> APIRouter:
+    """The QA and time-log routes of one recording: /api/pilot/s/<session folder>/qa and /timelog.
+
+    `p` is the pilot fixed at startup (local mode: only its own recording is served). On a shared server `resolve(request,
+    sid)` returns the signed-in user's pilot workspace for that recording (and has checked that they may open it)."""
     r = APIRouter()
 
-    @r.get("/api/pilot/qa")
-    def qa_route():
-        return {"issues": qa(p, validate, overlap)}
+    def pilot_of(request: Request, sid: str) -> Pilot:
+        q = resolve(request, sid) if resolve else (p if p and sid == p.session else None)
+        if q is None:
+            raise HTTPException(404)
+        return q
 
-    @r.post("/api/pilot/timelog")
-    def timelog_route(body: dict = Body(...)):
-        return log_time(p, body)
+    @r.get("/api/pilot/s/{sid}/qa")
+    def qa_route(request: Request, sid: str):
+        return {"issues": qa(pilot_of(request, sid), validate, overlap)}
+
+    @r.post("/api/pilot/s/{sid}/timelog")
+    def timelog_route(request: Request, sid: str, body: dict = Body(...)):
+        return log_time(pilot_of(request, sid), body)
 
     return r

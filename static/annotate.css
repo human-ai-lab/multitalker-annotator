@@ -178,3 +178,8 @@ body.pilot .an-emo, body.pilot #draftBtn, body.pilot label[title^="Show the yomi
   background: var(--soft); color: var(--fg); font-size: .85rem; font-weight: 400; }
 .qa-item b { text-transform: uppercase; font-size: .7rem; } .qa-item.error b { color: var(--bad); } .qa-item.warn b { color: #b45309; }
 .qa-item i { font-style: normal; color: var(--muted); } .qa-item:disabled { opacity: .6; cursor: default; }
+
+/* shared server: who is signed in. A dev login (no real authentication) is loud on purpose. */
+.an-whobar { display: flex; gap: 10px; align-items: center; justify-content: flex-end; padding: 4px 16px; font-size: .8rem; color: var(--muted); }
+.an-whobar .dev { background: var(--warn); color: #fff; font-weight: 700; padding: 1px 8px; border-radius: 8px; }
+.an-sess .due { color: var(--warn); font-weight: 600; }

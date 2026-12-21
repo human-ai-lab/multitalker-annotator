@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Transcribe</title>
+<link rel="stylesheet" href="/static/app.css">
+</head><body>
+<main>
+  <header class="top"><h1>Transcribe</h1></header>
+  <p id="msg" class="banner" hidden></p>
+
+  <form id="fLogin" class="card" autocomplete="on">
+    <h2>Sign in</h2>
+    <p><input id="email" type="email" autocomplete="username" placeholder="Email" required></p>
+    <p><input id="password" type="password" autocomplete="current-password" placeholder="Password" required></p>
+    <p><button class="big" type="submit">Sign in</button></p>
+    <p class="muted center"><a id="forgotLink" href="#" hidden>Forgot your password?</a><span id="noReset" class="muted" hidden>Forgot your password? Ask an admin to reset it.</span></p>
+  </form>
+
+  <form id="fForgot" class="card" hidden>
+    <h2>Reset by email</h2>
+    <p class="muted">We email a link, valid for 30 minutes, to the address of your account.</p>
+    <p><input id="forgotEmail" type="email" placeholder="Email" required></p>
+    <p><button class="big" type="submit">Send the link</button></p>
+    <p class="muted center"><a href="#" data-back>Back to sign in</a></p>
+  </form>
+
+  <form id="fNew" class="card" hidden>
+    <h2 id="newTitle">Choose a new password</h2>
+    <p><input id="current" type="password" autocomplete="current-password" placeholder="Current (temporary) password" hidden></p>
+    <p><input id="new1" type="password" autocomplete="new-password" placeholder="New password (at least 10 characters)" required minlength="10"></p>
+    <p><input id="new2" type="password" autocomplete="new-password" placeholder="New password again" required minlength="10"></p>
+    <p><button class="big" type="submit">Save password</button></p>
+  </form>
+</main>
+<script src="/static/login.js"></script>
+</body></html>

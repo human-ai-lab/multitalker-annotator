@@ -1,7 +1,7 @@
-"""Compatibility with the recorder (github.com/human-ai-lab/multitalker-recorder-annotator), which makes the session
+"""Compatibility with the recorder (github.com/human-ai-lab/multitalker-recorder), which makes the session
 folders this tool reads and which holds the originals of the files copied here.
 
-Skipped when the recorder is not checked out next to this repo (`../multitalker-recorder-annotator`). To run against
+Skipped when the recorder is not checked out next to this repo (`../multitalker-recorder`, or the older name `../multitalker-recorder-annotator`). To run against
 another checkout: RECORDER_REPO=/path/to/it pytest.
 """
 from __future__ import annotations
@@ -14,8 +14,10 @@ from pathlib import Path
 
 import pytest
 
+from tools.common import recorder_repo
+
 HERE = Path(__file__).resolve().parent.parent
-REC = Path(os.environ.get("RECORDER_REPO") or HERE.parent / "multitalker-recorder-annotator")
+REC = recorder_repo(os.environ.get("RECORDER_REPO"))
 pytestmark = pytest.mark.skipif(not (REC / "tools" / "align.py").is_file(), reason=f"recorder repo not found at {REC}")
 
 

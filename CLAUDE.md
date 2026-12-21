@@ -4,8 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A local-only browser annotator for multi-speaker recordings made by the sibling recorder repo
-(`../multitalker-recorder-annotator`, github.com/human-ai-lab/multitalker-recorder-annotator). FastAPI backend + a
+A browser annotator (local by default; `--serve` makes it a shared server) for multi-speaker recordings made by the sibling recorder repo
+(`../multitalker-recorder`, github.com/human-ai-lab/multitalker-recorder). FastAPI backend + a
 single-page vanilla-JS frontend (no build step, no bundler, no npm). Two modes share one page and one backend:
 
 - **Default mode**: per-segment four-line Japanese transcription (漢字 / よみ / 高低 pitch / romaji), one emotion,
@@ -22,7 +22,7 @@ There is no `.venv` checked in; create one first.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt     # runtime deps + pytest + httpx
-.venv/bin/python -m tools.annotate ../multitalker-recorder-annotator/recordings/<session>   # run (http://127.0.0.1:8765/annotate)
+.venv/bin/python -m tools.annotate ../multitalker-recorder/recordings/<session>   # run (http://127.0.0.1:8765/annotate)
 .venv/bin/python -m tools.annotate --recover <session>     # restore newest readable transcript.json backup
 .venv/bin/python -m tools.reading "今日は東京へ行きます。"     # try the yomigana/romaji drafter
 .venv/bin/python -m pytest                                  # all tests
@@ -33,7 +33,7 @@ No linter or formatter is configured. `requirements-ai.txt` (faster-whisper, she
 `tools.asr_draft`; `--engine haas` needs Haas-ASR's own environment (`../Haas-ASR/.venv`, see README), not this one.
 
 Tests use only synthetic fixtures (`tests/conftest.py`: `make_session`, tiny WAVs, `FakeOverlap` standing in for
-`corpus.overlap`). Tests against `../HAI001-dataset` and `../multitalker-recorder-annotator` (or `RECORDER_REPO=`)
+`corpus.overlap`). Tests against `../HAI001-dataset` and `../multitalker-recorder` (or `RECORDER_REPO=`)
 are skipped when those checkouts are absent. There are no frontend/JS tests; UI changes are covered only through the
 HTTP API tests.
 
@@ -50,6 +50,12 @@ HTTP API tests.
   top-level `speech` array, and overlap flags derive from speech, not turn edges. `reconcile_speech` /
   `update_removed` keep speech consistent through split/delete/Undo. Work files record role/annotator and
   fingerprints of `vad.json`/`draft.json`/alignment, and refuse to resume if any changed.
+- `serve.py` / `auth.py` / `schedule_meta.py`: the shared-server mode (`--serve`, see README "Shared server"). `Serve` decides
+  per request who may open a recording (conflict of interest, assignments), which pilot workspace they use
+  (`Serve.pilot_for` builds a `Pilot` per request; the closure-bound `pilot` of `make_router` is only the local mode) and
+  which transcript file is theirs (`transcript_<code>`). `auth.install` is the login gate and cross-site check; its only
+  backends: `dev:<id>` (loopback only) and `accounts` (`accounts.py` store + `login.py` routes + `mailer.py`; passwords only as scrypt hashes,
+  reset tokens only as hashes, SMTP credentials only from env or a chmod-600 `.annotator/smtp.json`, never logged or shown). `Directory` (`--assignments FILE`) is the offline stand-in for the scheduler.
 - `fsio.py`: every write of the annotator's own files goes through here (atomic temp+rename, `.bak1..3`, "missing =
   new but unreadable ≠ new" via `Unreadable`, `recover`). Don't write `transcript.json` / `work_*.json` any other way.
 - `reading.py`: yomigana/romaji drafts via fugashi + unidic-lite (optional; the page degrades to manual typing).
@@ -74,5 +80,8 @@ lives only in JS.
   `tappedEmotion`), the ratings schema (`RATINGS`/`FLAGS` ↔ `RATING_SCALES`), devoiced ＊ ↔ `D` ↔ capital-vowel romaji.
 - Output column order (`transcript.tsv`) is `speaker, device, start_s, end_s, dur_s, emotion, text, kana, pitch, romaji`
   then the ratings; downstream tools read it.
+- Shared server: **never read or write another annotator's file** (`transcript_<code>`, `work_<code>`, `final*.json`), and every
+  route that touches a recording goes through `find(request, sid)` (login, conflict of interest, assignment). Files keep
+  speaker **ids**, never real names. The dev login must stay loopback-only.
 - Pilot mode refuses unaligned multi-device sessions and serves exactly one recording; the server binds 127.0.0.1 only.
 - `recordings/` and `PILOT/` are git-ignored session data (real participants); never commit them.
