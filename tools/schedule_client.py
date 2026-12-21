@@ -133,7 +133,7 @@ class SchedulerDirectory(Directory):
     answer is kept on disk and in memory, so a lost connection or a bad answer never empties the page."""
 
     def __init__(self, client: Client, rec: Path, state: Path, show_names: str = "admin", background: bool = True):
-        super().__init__({"show_names": show_names})
+        super().__init__({"show_names": show_names, "enforced": True})   # the scheduler decides who sees what, even while its list is empty
         self.client, self.rec, self.cache = client, Path(rec), Path(state) / "scheduler-cache.json"
         self.show_names, self.background = show_names, background
         self.fetched = 0.0

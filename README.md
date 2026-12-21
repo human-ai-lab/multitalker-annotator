@@ -404,7 +404,8 @@ python -m tools.annotate ../multitalker-recorder/recordings --serve --auth sched
 ```
 
 - `code` is the annotator id in file names and `timelog.csv` (`r1`, `r2`; letters, digits, `-`, `_`, at most 32). It defaults to the user id.
-- With assignments, an annotator sees only their own recordings; an admin sees all. A recording that is not yours answers 404.
+- With assignments (an `--assignments` file, or the scheduler), an annotator sees only their own recordings; an admin sees all. A recording that is not yours answers 404. This holds while the list is empty too: no assignments yet, or a scheduler that has not answered and has nothing cached, opens nothing. Without `--assignments` and without the scheduler (the offline trial), every recording the user did not speak in is open.
+- Every write (save, time log, Mark done) carries the annotator the page was opened as. If the browser has since signed in as someone else (in another tab), the server refuses with 409 and writes nothing, so work never lands in the next person's file.
 - An assignment with `pilot_id` is pilot mode for that user (`--pilot DIR` is then required): `PILOT/<id>/work_<code>.json`,
   `final.json` for the primary and `final_b.json` for the second. The same person cannot be both, and the second never sees the primary's work.
   An assignment without it is the default page.

@@ -12,7 +12,9 @@ annotator codes and the annotation assignments. The scheduler's own API (a later
 
 Rules (each one is checked on every request, not only when the page lists sessions):
   - Conflict of interest: nobody opens a recording they spoke in (schedule.participants / a device's speaker_id).
-  - With assignments configured an annotator sees only their own; an admin sees every recording.
+  - With assignments configured (a file, or the scheduler: even while its list is empty) an annotator sees only their own;
+    an admin sees every recording.
+  - A write must say which annotator its page was opened as (`as`); a page opened as someone else gets 409 (Serve.bound).
   - The independent second annotation must be by someone other than the primary one (checked when the file loads).
   - Work never crosses annotators: default-mode text goes to transcript_<code>.json, pilot work to work_<code>.json,
     and no route reads another annotator's file.
@@ -36,6 +38,9 @@ class Directory:
         self.show_names = doc.get("show_names", "admin")
         self.users: dict[str, dict] = {str(k): v for k, v in (doc.get("users") or {}).items() if isinstance(v, dict)}
         self.assignments: list[dict] = [a for a in (doc.get("assignments") or []) if isinstance(a, dict)]
+        # Whether annotators are limited to their own assignments is decided by the setup, not by the list's length: an
+        # assignments file or the scheduler that has (for now) no assignments for anyone means nobody may open anything.
+        self.enforced = bool(doc.get("enforced")) or bool(self.assignments)
         if self.show_names not in ("admin", "all"):
             raise SystemExit(f'"show_names" must be "admin" or "all", not {self.show_names!r}.')
         seen_codes: dict[str, str] = {}
@@ -69,7 +74,8 @@ class Directory:
         if path is None:
             return cls()
         try:
-            return cls(json.loads(path.read_text(encoding="utf-8")))
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            return cls({**doc, "enforced": True} if isinstance(doc, dict) else doc)   # a file was given: its list is the rule, even if empty
         except (OSError, ValueError) as e:
             raise SystemExit(f"{path}: cannot read the assignments file ({e}).")
 
@@ -104,6 +110,13 @@ class Serve:
         """Default-mode transcript file name (without .json/.tsv): one per annotator."""
         return f"transcript_{user.code}"
 
+    def bound(self, request: Request, body: dict) -> None:
+        """Refuse a write made by a page that was loaded as someone else (another tab signed out and in as a different
+        annotator): the cookie is the new user's, the content is the old one's. Checked before anything is written."""
+        user = self.user(request)
+        if body.get("as") != user.code:
+            raise HTTPException(409, {"reason": "other_user", "message": "This page was opened as a different annotator than the one signed in now. Nothing was saved; reload the page."})
+
     # ---- which recordings ----
     def mine(self, user: User, sid: str) -> list[dict]:
         return [a for a in self.dir.assignments if a["session"] == sid and (a["user"] == user.id or self.dir.code_of(a["user"]) == user.code)]
@@ -117,7 +130,7 @@ class Serve:
         """(status, why) if this user may not open this recording; None if they may."""
         if spoke_in(meta, user.id):
             return 403, "You took part in this recording, so you cannot annotate it."
-        if self.dir.assignments and not user.admin and not self.mine(user, sid):
+        if self.dir.enforced and not user.admin and not self.mine(user, sid):
             return 404, ""   # not theirs: the same answer as a recording that does not exist
         return None
 

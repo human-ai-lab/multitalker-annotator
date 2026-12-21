@@ -216,6 +216,31 @@ def test_the_last_answer_survives_an_outage_and_a_restart(tmp_path, rec):
     assert len(again.assignments) == 3 and again.users["u3"]["name"] == "Chie"
 
 
+def test_no_assignments_means_no_recordings_not_every_recording(tmp_path, rec):
+    """An empty list (nothing assigned yet, all cancelled, or the first fetch failed with no cache) must not open the recordings."""
+    st = stub([])
+    app, _, serve = world(tmp_path, rec, st)
+    assert serve.dir.assignments == [] and serve.dir.enforced
+    sign_in(app, st, "u4")
+    assert app.get("/api/annotate/sessions").json() == []
+    assert app.get("/api/annotate/s/S2").status_code == 404
+    assert app.get("/api/annotate/s/S2/audio/spk1").status_code == 404
+    assert app.put("/api/annotate/s/S2/transcript", json={"rev": 0, "segments": [seg()], "as": "r2"}).status_code == 404
+    boss = TestClient(annotate.make_serve_app(rec, serve), follow_redirects=False, base_url=PUBLIC)
+    sign_in(boss, st, "boss")
+    assert {x["id"] for x in boss.get("/api/annotate/sessions").json()} == {"S1", "S2"}     # an admin still sees everything
+
+
+def test_a_first_fetch_that_fails_does_not_open_the_recordings(tmp_path, rec):
+    st = stub()
+    st.app.state.fail = 503                                                  # down at start-up, and no cache yet
+    app, _, serve = world(tmp_path, rec, st)
+    assert serve.dir.error and serve.dir.assignments == []
+    st.app.state.fail = 0
+    sign_in(app, st, "u4")
+    assert app.get("/api/annotate/s/S2").status_code == 404
+
+
 def test_an_inconsistent_answer_is_not_adopted(tmp_path, rec):
     app, st, serve = world(tmp_path, rec)
     st.app.state.assignments.append({"id": "a7", "sessionId": "r2", "userId": "u3", "role": "SECOND", "pilotId": "P1"})
@@ -233,7 +258,7 @@ def test_a_wrong_token_is_an_error_not_an_empty_list(tmp_path, rec):
 # ---------------- progress ----------------
 def save(app, sid="S2", rev=0, texts=("あ", "")):
     segs = [{**seg(1.0 + i, 2.0 + i, t), "id": f"g{i}"} for i, t in enumerate(texts)]
-    r = app.put(f"/api/annotate/s/{sid}/transcript", json={"rev": rev, "writer": "w", "segments": segs})
+    r = app.put(f"/api/annotate/s/{sid}/transcript", json={"rev": rev, "writer": "w", "segments": segs, "as": "r1"})
     assert r.status_code == 200, r.text
     return r.json()["rev"]
 
@@ -255,7 +280,7 @@ def test_saving_records_progress_and_it_is_reported(tmp_path, rec):
 def test_an_unchecked_asr_draft_is_not_counted_as_done(tmp_path, rec):
     app, st, serve = world(tmp_path, rec)
     sign_in(app, st, "u3")
-    r = app.put("/api/annotate/s/S2/transcript", json={"rev": 0, "segments": [{**seg(), "asr": True}]})
+    r = app.put("/api/annotate/s/S2/transcript", json={"rev": 0, "segments": [{**seg(), "asr": True}], "as": "r1"})
     assert r.status_code == 200
     assert serve.progress.get("a2")["done"] == 0
 
@@ -263,15 +288,15 @@ def test_an_unchecked_asr_draft_is_not_counted_as_done(tmp_path, rec):
 def test_mark_done_and_reopen(tmp_path, rec):
     app, st, serve = world(tmp_path, rec)
     sign_in(app, st, "u3")
-    assert app.post("/api/annotate/s/S2/done", json={"done": True}).json() == {"done": True}
+    assert app.post("/api/annotate/s/S2/done", json={"done": True, "as": "r1"}).json() == {"done": True}
     assert serve.progress.get("a2")["status"] == "done"
     save(app)                                                          # more work does not reopen a finished assignment
     assert serve.progress.get("a2")["status"] == "done"
     assert app.get("/api/annotate/s/S2").json()["assignment"]["status"] == "done"
-    app.post("/api/annotate/s/S2/done", json={"done": False})
+    app.post("/api/annotate/s/S2/done", json={"done": False, "as": "r1"})
     assert serve.progress.get("a2")["status"] == "in_progress"
     sign_in(app, st, "u4")
-    assert app.post("/api/annotate/s/S1/done", json={"done": True}).status_code == 404     # not theirs
+    assert app.post("/api/annotate/s/S1/done", json={"done": True, "as": "r1"}).status_code == 404     # not theirs
 
 
 def test_progress_is_kept_and_retried_while_the_scheduler_is_down(tmp_path, rec):
@@ -323,9 +348,9 @@ def test_pilot_minutes_are_counted_once_per_block(tmp_path):
     app = TestClient(annotate.make_serve_app(sdir.parent, serve), follow_redirects=False, base_url=PUBLIC)
     sign_in(app, st, "u3")
     for _ in range(2):                                                  # the page retries a block with the same key
-        assert app.post("/api/pilot/s/S1/timelog", json={"task": "transcription", "minutes": 7.5, "key": "k1"}).status_code == 200
+        assert app.post("/api/pilot/s/S1/timelog", json={"task": "transcription", "minutes": 7.5, "key": "k1", "as": "r1"}).status_code == 200
     assert serve.progress.get("a1")["minutes"] == 7.5
-    assert app.post("/api/pilot/s/S1/timelog", json={"task": "qa", "minutes": 2, "key": "k2"}).status_code == 200
+    assert app.post("/api/pilot/s/S1/timelog", json={"task": "qa", "minutes": 2, "key": "k2", "as": "r1"}).status_code == 200
     assert serve.progress.get("a1")["minutes"] == 9.5
 
 

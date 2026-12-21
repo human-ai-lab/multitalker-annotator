@@ -75,7 +75,7 @@ same file gated on a `PILOT` object (`pilotInit`, timer, QA panel). Morae/pitch/
 lives only in JS.
 
 **Cross-layer invariants to keep in mind**
-- Save protocol: the page sends `{rev, writer, segments}`. The server writes `transcript.tsv` first, `transcript.json`
+- Save protocol: the page sends `{rev, writer, segments}` (on a shared server also `as`, the annotator it was opened as; `Serve.bound` refuses a mismatch). The server writes `transcript.tsv` first, `transcript.json`
   last (its `rev` is the commit), and distinguishes its own lost-answer retry (matching `digest`/`writer`) from another
   window's write (409). Segments for a device with no audio are not sent by the page and are carried over server-side.
 - Several rules exist twice, in Python and JS, and must change together: default-emotion choice (`_emotion_for` ↔

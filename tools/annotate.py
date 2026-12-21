@@ -579,6 +579,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                "readings": reading.available(),  # can yomigana be drafted from the text?
                "transcript": transcript}
         if serve:
+            out["as"] = user.code   # the page sends it back with every write (Serve.bound)
             out["schedule"] = schedule_info(meta)
             out["assignment"] = _assign_row(*_mine(serve, user, sdir.name))
         out["hidden"] = {k: n for k in sorted({g["device"] for g in transcript["segments"]} - set(files))
@@ -639,6 +640,8 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
         sdir, meta = find(request, sid)
         pilot = pilot_of(request, sdir.name)
         user = me(request)
+        if serve:
+            serve.bound(request, body)
         if pilot:
             rev = pilot_mod.save(pilot, meta, body, overlap, track_files(meta, timeline(sdir, meta)[1]))
         else:
@@ -657,6 +660,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
             user = serve.user(request)
             if not serve.assignment(user, sdir.name):
                 raise HTTPException(404, "This recording is not assigned to you.")
+            serve.bound(request, body)
             on = body.get("done") is True
             serve.note(user, sdir.name, status="done" if on else "in_progress")
             return {"done": on}
@@ -817,7 +821,7 @@ def make_serve_app(rec: Path, serve: Serve, overlap=None, validate=None) -> Fast
             return serve.pilot_for(user, sdir.name, rec)
         def after_log(request: Request, sid: str, minutes: float):
             serve.note(serve.user(request), sid, minutes=minutes)
-        app.include_router(pilot_mod.make_router(None, validate, overlap, resolve, after_log))
+        app.include_router(pilot_mod.make_router(None, validate, overlap, resolve, after_log, serve.bound))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
 

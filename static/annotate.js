@@ -227,7 +227,7 @@ function doneInit() {
   isDone = info.assignment?.status === "done";
   b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
   b.onclick = async () => {
-    const r = await fetch(api("/done"), { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ done: !isDone }) });
+    const r = await fetch(api("/done"), { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ done: !isDone, as: info.as }) });
     if (!r.ok) return toast("Could not tell the server", "err", 4000);
     isDone = (await r.json()).done;
     b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
@@ -1459,10 +1459,11 @@ async function save() {
   dirty = false;
   let failed = false;
   try {
-    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs }) });
+    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs, as: info.as }) });
     if (r.status === 409) {
+      const why = (await r.json().catch(() => ({}))).detail;   // `as`: the page was opened as someone else than the one signed in now
       conflict = dirty = true;
-      banner("This transcript was changed in another window. Reload this page to continue; what you changed here " +
+      banner(why?.reason === "other_user" ? why.message : "This transcript was changed in another window. Reload this page to continue; what you changed here " +
         "since the last save is not saved.");
       saveState("Not saved", true);
     } else if (!r.ok) {
@@ -1638,7 +1639,7 @@ async function sendBlocks() {
       const b = blocks[0], ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 8000);
       let status = 0;
       try {
-        status = (await fetch(`/api/pilot/s/${encodeURIComponent(sid)}/timelog`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(b), signal: ctl.signal })).status;
+        status = (await fetch(`/api/pilot/s/${encodeURIComponent(sid)}/timelog`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ ...b, as: info.as }), signal: ctl.signal })).status;
       } catch { /* offline or slow: kept, tried again at the next stop or page load */ }
       clearTimeout(t);
       if (status === 400) toast(`The ${b.minutes} min ${TASK_LABEL[b.task] || b.task} block was refused by the server and is dropped. Note it by hand in timelog.csv.`, "err", 12000);
