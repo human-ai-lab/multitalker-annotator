@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -334,6 +335,53 @@ def test_the_level_comparison_is_only_for_pause_based_segments_of_several_wearer
     (sdir3 / "session.json").write_text(json.dumps(meta))
     (base3 / "spk2.wav").rename(base3 / "center.wav")
     run(monkeypatch, sdir3, "--engine", "haas")
+
+
+def test_the_crosstalk_note_is_for_every_engine_and_the_voiceprint_note_only_for_focus(tmp_path, monkeypatch, capsys):
+    FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, -16)
+    run(monkeypatch, sdir, "--engine", "haas", "--no-focus")        # no voiceprints: the segments can still be doubled by crosstalk
+    out = capsys.readouterr().out
+    assert "draft_rttm" in out and "transcribed twice" in out and "level comparison" not in out
+    run(monkeypatch, sdir, "--engine", "haas")
+    out = capsys.readouterr().out
+    assert "draft_rttm" in out and "level comparison" in out
+
+
+def test_enrollment_comes_only_from_stretches_that_are_also_a_segment(tmp_path, monkeypatch):
+    # the levels say spk1 is alone 1-11, but the page will only have a segment at 1-6 (the pause detector leaves out chirps and non-speech)
+    fake = FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, -16)
+    monkeypatch.setattr(annotate, "draft", lambda *a: {"source": "silence", "segments": [
+        {"device": "spk1", "start": 1.0, "end": 6.0}, {"device": "spk2", "start": 13.0, "end": 17.0}]})
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert [f for f, _ in fake.embedded] == [220, 330]
+    assert [round(sec, 1) for _, sec in fake.embedded] == [5.0, 4.0]
+
+
+def test_a_session_with_an_ai_device_keeps_the_pause_based_enrollment(tmp_path, monkeypatch, capsys):
+    # draft_rttm compares an AI loopback track by its own rule (digital silence between turns), so the plain level rule is not applied
+    FakeHaas(monkeypatch)
+    sdir, base = make_default(tmp_path)
+    meta = meta_of(sdir)
+    meta["devices"]["ai"] = dict(meta["devices"]["spk2"], wav_file="ai.wav")
+    (sdir / "session.json").write_text(json.dumps(meta))
+    sf.write(str(base / "ai.wav"), np.zeros(SR * 14, np.float32), SR)
+    monkeypatch.setattr(D, "level_segments", lambda paths: pytest.fail("levels compared although an AI track is in the session"))
+    monkeypatch.setattr(annotate, "draft", lambda *a: {"source": "silence", "segments": [
+        {"device": "spk1", "start": 1.0, "end": 6.0}, {"device": "ai", "start": 8.0, "end": 9.0}]})
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert "level comparison" not in capsys.readouterr().out and (base / "asr_draft.json").exists()
+
+
+def test_the_level_rule_keeps_draft_rttms_constants():
+    # the copy of draft_rttm here is verbatim and may be updated from the recorder's; the rule in level_segments is ours, so its numbers are read back
+    import re
+    src = Path(draft_rttm.__file__).read_text()
+    default = lambda flag: float(re.search(rf'"{flag}".*?default=([\d.]+)', src).group(1))
+    assert (default("--snr-db"), default("--overlap-db"), default("--min-dur"), default("--min-gap")) == \
+           (D.LEVEL_SNR_DB, D.LEVEL_OVERLAP_DB, D.LEVEL_MIN_DUR_S, D.LEVEL_MIN_GAP_S)
+    assert "np.percentile(E, 10, axis=1, keepdims=True)" in src and "size=(1, 7)" in src and "loudest - args.overlap_db" in src
 
 
 # ---------------- the flag survives saves ----------------

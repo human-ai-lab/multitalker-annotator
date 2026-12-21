@@ -137,7 +137,8 @@ track also holds the other speakers' bleed as segments of its own, so no one wou
 then made from a **level comparison** instead: each track is measured against its own noise floor (so iPads with different gains compare
 fairly), and a stretch counts as one speaker's alone when only their track is within 6 dB of the loudest one: the same per-frame rule as
 `tools.draft_rttm`, which is why running that first changes nothing for the voiceprints. The segments that get transcribed are the same as
-before. Where both voices reach both mics at levels within about 6 dB of each other nobody is alone: that speaker is transcribed without
+before, which means that with strong crosstalk the pauses still make a segment of the same speech on every track (and so two texts): for any engine, run
+`tools.draft_rttm` and `tools.utterances` first (see above), their segments reject crosstalk. Where both voices reach both mics at levels within about 6 dB of each other nobody is alone: that speaker is transcribed without
 focus, and the run says so.
 
 With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
