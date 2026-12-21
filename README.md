@@ -375,7 +375,23 @@ python -m tools.accounts list | passwd EMAIL | remove EMAIL      # --state DIR f
   (`{"host": ..., "port": 587, "user": ..., "password": ..., "from": ..., "security": "starttls"}`, which must be chmod 600).
 - On a network address it refuses to start without HTTPS: `--ssl-certfile/--ssl-keyfile`, or `--behind-proxy` when a reverse proxy provides it.
 
-The scheduler login (Google, through the scheduler app) is a later `--auth` backend behind the same interface.
+**The scheduler** (`--auth scheduler`: sign-in, assignments, names and progress through the lab's scheduler app, multitalker-recorder PR #8).
+The scheduler side of this does not exist yet; the annotator side is built against `tools/stub_scheduler.py`, which follows the endpoints proposed
+in the comment on that PR:
+
+```bash
+python -m tools.stub_scheduler --data stub.json --public-url http://127.0.0.1:8765 --state .annotator   # a fake scheduler; writes .annotator/scheduler.json
+python -m tools.annotate ../multitalker-recorder/recordings --serve --auth scheduler --public-url http://127.0.0.1:8765 --port 8765
+```
+
+- **Settings** are never on a command line: `ANNOTATOR_SCHEDULE_URL`, `ANNOTATOR_API_TOKEN` (bearer, 32+), `ANNOTATOR_AUTH_SECRET` (signs the sign-in token, 32+, a different value), or `.annotator/scheduler.json` (chmod 600). `https` only (http for localhost).
+- **Sign-in** goes through the scheduler (Google stays there). `/auth/login` sends the browser to `{scheduler}/annotator/launch?return=<public-url>/auth/callback&state=<random>`; the scheduler returns it to
+  the callback with a ≤60 s HS256 token whose `aud` is `--public-url` and whose `nonce` is that state; it is accepted once, in the browser that started it, for the roles ANNOTATOR and ADMIN only.
+- **Assignments and names** come from `GET /api/annotator/assignments` and `/api/annotator/users?ids=`, refreshed every minute in the background. An assignment's `sessionId` is matched to the recording whose `session.json` has
+  that `schedule.sessionId`. The last good answer is kept on disk, so an outage or a bad answer never empties the page. The same visibility and conflict-of-interest rules apply.
+- **Progress** (status, segments, those with text, pilot minutes, revision) is recorded in `.annotator/progress.json` for every login backend, and with a scheduler it is POSTed to
+  `/api/annotator/assignments/{id}/progress` (newest state wins; retried every minute; a refusal is kept and retried only after new work). Never any text. The editor's **Mark done** button sets the status.
+- **Progress report** (admins): `/annotate/report` lists every assignment with status, done/total, minutes, overdue and whether the scheduler has been told.
 
 **Assignments file** (`--assignments`; the offline stand-in for the scheduler's assignment API):
 
@@ -415,6 +431,10 @@ tools/serve.py        shared server rules: assignments, who may open what, per-a
 tools/auth.py         shared server login gate, the dev bypass, and the cross-site write check
 tools/accounts.py     email + password accounts (python -m tools.accounts), reset tokens
 tools/login.py        the accounts login: sessions, sign-in page routes, throttling, emailed reset
+tools/schedule_client.py  the scheduler's API, its sign-in settings, assignments and names with an offline cache
+tools/progress.py     per-assignment progress, and sending it to the scheduler
+tools/jwtlite.py      HS256 sign-in tokens (stdlib only)
+tools/stub_scheduler.py  a fake scheduler for trying and testing the above
 tools/mailer.py       SMTP settings (env or .annotator/smtp.json) and the one mail it sends
 tools/schedule_meta.py  the recorder scheduler's `schedule` block in session.json; who spoke in a recording
 tests/                pytest suite (synthetic fixtures; recorder and HAI001 checks skip when absent)

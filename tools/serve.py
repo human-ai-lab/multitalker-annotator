@@ -55,7 +55,8 @@ class Directory:
             a["role"] = a.get("role", "primary")
             key = (a["session"], a.get("pilot_id") or "")
             roles = by_work.setdefault(key, {})
-            if a["role"] in roles and roles[a["role"]]["user"] != a["user"]:
+            if a.get("pilot_id") and a["role"] in roles and roles[a["role"]]["user"] != a["user"]:   # one final.json / final_b.json each;
+                # on the default page every annotator has their own file, so several people may work on one recording
                 raise SystemExit(f"{a['session']}: two different {a['role']} annotators (assignments {roles[a['role']]['id']!r} and {a['id']!r}).")
             roles[a["role"]] = a
         for (sess, _), roles in by_work.items():
@@ -72,6 +73,9 @@ class Directory:
         except (OSError, ValueError) as e:
             raise SystemExit(f"{path}: cannot read the assignments file ({e}).")
 
+    def fresh(self) -> None:
+        """Called on every request. The file-based directory never changes; the scheduler's refreshes itself here."""
+
     def code_of(self, uid: str) -> str:
         return str(self.users.get(uid, {}).get("code") or uid)
 
@@ -80,11 +84,17 @@ class Directory:
 
 
 class Serve:
-    def __init__(self, auth, directory: Directory, pilot_dir: Path | None = None):
-        self.auth, self.dir, self.pilot_dir = auth, directory, pilot_dir
+    def __init__(self, auth, directory: Directory, pilot_dir: Path | None = None, progress=None):
+        self.auth, self.dir, self.pilot_dir, self.progress = auth, directory, pilot_dir, progress
+
+    def note(self, user: User, sid: str, **kw) -> None:
+        """Record progress on this user's assignment of this recording (nothing if there is none, or no progress store)."""
+        if self.progress:
+            self.progress.record(self.assignment(user, sid), **kw)
 
     # ---- who ----
     def user(self, request: Request) -> User:
+        self.dir.fresh()
         u = getattr(request.state, "user", None)
         if u is None:
             raise HTTPException(401, "sign in first")

@@ -700,7 +700,7 @@ def log_time(p: Pilot, body: dict) -> dict:
     return {"logged": minutes}
 
 
-def make_router(p: Pilot | None, validate, overlap=None, resolve=None) -> APIRouter:
+def make_router(p: Pilot | None, validate, overlap=None, resolve=None, after_log=None) -> APIRouter:
     """The QA and time-log routes of one recording: /api/pilot/s/<session folder>/qa and /timelog.
 
     `p` is the pilot fixed at startup (local mode: only its own recording is served). On a shared server `resolve(request,
@@ -719,6 +719,9 @@ def make_router(p: Pilot | None, validate, overlap=None, resolve=None) -> APIRou
 
     @r.post("/api/pilot/s/{sid}/timelog")
     def timelog_route(request: Request, sid: str, body: dict = Body(...)):
-        return log_time(pilot_of(request, sid), body)
+        out = log_time(pilot_of(request, sid), body)
+        if after_log and not out.get("duplicate"):
+            after_log(request, sid, out["logged"])   # a retried block (same key) must not count twice
+        return out
 
     return r

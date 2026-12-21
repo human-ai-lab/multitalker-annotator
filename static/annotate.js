@@ -203,6 +203,12 @@ async function showWho() {
   const t = document.createElement("span");
   t.textContent = `${u.name}${u.name !== u.id ? ` (${u.id})` : ""} · ${u.role}`;
   bar.append(t);
+  if (u.role === "admin") {
+    const l = document.createElement("a");
+    l.href = "/annotate/report";
+    l.textContent = "Progress";
+    bar.append(l);
+  }
   if (u.logout) {   // a real login (not the dev bypass): the way out
     const b = document.createElement("button");
     b.className = "ghost small";
@@ -211,6 +217,21 @@ async function showWho() {
     bar.append(b);
   }
   bar.hidden = false;
+}
+
+// "Mark done": the annotator's own statement that this assignment is finished (shared server, when it is assigned to them)
+let isDone = false;
+function doneInit() {
+  const b = $("doneBtn");
+  b.hidden = !info.assignment;
+  isDone = info.assignment?.status === "done";
+  b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
+  b.onclick = async () => {
+    const r = await fetch(api("/done"), { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ done: !isDone }) });
+    if (!r.ok) return toast("Could not tell the server", "err", 4000);
+    isDone = (await r.json()).done;
+    b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
+  };
 }
 
 // ---------------- session list ----------------
@@ -246,6 +267,7 @@ async function openSession() {
   document.title = `${info.name} · Transcribe`;
   $("title").textContent = info.name;
   $("sched").textContent = [schedText(info.schedule), assignText(info.assignment)].filter(Boolean).join(" · ");
+  doneInit();
   $("editor").hidden = false;
   readTheme();
 

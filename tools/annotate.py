@@ -68,6 +68,7 @@ from tools import fsio
 from tools import pilot as pilot_mod
 from tools import auth as auth_mod
 from tools import reading
+from tools.progress import Progress
 from tools.schedule_meta import schedule_info
 from tools.serve import Directory, Serve
 from tools.common import CHIRP_DUR, ROOM_MICS, load_session, recorder_repo
@@ -484,9 +485,14 @@ def _rewrite_table(base: Path, segs: list[dict], stem: str = "transcript") -> No
 
 
 # ---------------- HTTP ----------------
-def _assign_row(a: dict | None) -> dict | None:
-    """What the page shows of an assignment (id, role, due date, tasks), never the other annotator's."""
-    return {k: a.get(k) for k in ("id", "role", "pilot_id", "due", "tasks")} if a else None
+def _mine(serve: Serve, user, sid: str) -> tuple[dict | None, dict | None]:
+    a = serve.assignment(user, sid)
+    return a, (serve.progress.get(a["id"]) if a and serve.progress else None)
+
+
+def _assign_row(a: dict | None, progress: dict | None = None) -> dict | None:
+    """What the page shows of an assignment (id, role, due date, tasks, status), never the other annotator's."""
+    return {**{k: a.get(k) for k in ("id", "role", "pilot_id", "due", "tasks")}, "status": (progress or {}).get("status", "assigned")} if a else None
 
 
 def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Serve | None = None) -> APIRouter:
@@ -540,7 +546,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                 out.append({"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
                             "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
                             "tracks": list(track_files(meta, base)),
-                            **({"schedule": schedule_info(meta), "assignment": _assign_row(serve.assignment(user, sdir.name))} if serve else {}),
+                            **({"schedule": schedule_info(meta), "assignment": _assign_row(*_mine(serve, user, sdir.name))} if serve else {}),
                             "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip() and not g.get("asr"))})  # drafted text nobody checked is not done
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # a broken session folder should not hide the others
@@ -574,7 +580,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                "transcript": transcript}
         if serve:
             out["schedule"] = schedule_info(meta)
-            out["assignment"] = _assign_row(serve.assignment(user, sdir.name))
+            out["assignment"] = _assign_row(*_mine(serve, user, sdir.name))
         out["hidden"] = {k: n for k in sorted({g["device"] for g in transcript["segments"]} - set(files))
                          if (n := sum(1 for g in transcript["segments"] if g["device"] == k))}  # kept, but not shown: no audio
         if pilot:  # the pilot's own working segments replace the page's transcript; no readings, no emotions
@@ -632,10 +638,52 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
     def save(request: Request, sid: str, body: dict = Body(...)):
         sdir, meta = find(request, sid)
         pilot = pilot_of(request, sdir.name)
-        if pilot:
-            return {"rev": pilot_mod.save(pilot, meta, body, overlap, track_files(meta, timeline(sdir, meta)[1]))}
         user = me(request)
-        return {"rev": save_transcript(sdir, meta, body, stem_of(request), user.code if user else "")}
+        if pilot:
+            rev = pilot_mod.save(pilot, meta, body, overlap, track_files(meta, timeline(sdir, meta)[1]))
+        else:
+            rev = save_transcript(sdir, meta, body, stem_of(request), user.code if user else "")
+        if serve:
+            rows = [g for g in body.get("segments") or [] if isinstance(g, dict)]
+            serve.note(user, sdir.name, segments=len(rows), rev=rev,
+                       done=sum(1 for g in rows if str(g.get("text") or "").strip() and not g.get("asr")))
+        return {"rev": rev}
+
+    if serve:
+        @r.post("/api/annotate/s/{sid}/done")
+        def mark_done(request: Request, sid: str, body: dict = Body(...)):
+            """The annotator says they are finished (or reopens it): the status the scheduler is told."""
+            sdir, meta = find(request, sid)
+            user = serve.user(request)
+            if not serve.assignment(user, sdir.name):
+                raise HTTPException(404, "This recording is not assigned to you.")
+            on = body.get("done") is True
+            serve.note(user, sdir.name, status="done" if on else "in_progress")
+            return {"done": on}
+
+        @r.get("/api/annotate/report")
+        def report(request: Request):
+            """Who is where with which assignment (admins only): the page behind /annotate/report."""
+            user = serve.user(request)
+            if not user.admin:
+                raise HTTPException(403, "admins only")
+            prog, today = serve.progress.all() if serve.progress else {}, datetime.now().date().isoformat()
+            rows = []
+            for a in serve.dir.assignments:
+                p = prog.get(a["id"], {})
+                status = p.get("status", "assigned")
+                rows.append({"id": a["id"], "session": a["session"], "user": a["user"], "name": serve.dir.name_of(a["user"]),
+                             "code": serve.dir.code_of(a["user"]), "role": a["role"], "pilot_id": a.get("pilot_id"), "due": a.get("due"),
+                             "status": status, "segments": p.get("segments", 0), "done": p.get("done", 0), "minutes": p.get("minutes", 0),
+                             "overdue": bool(a.get("due") and a["due"] < today and status != "done"),
+                             "reported": bool(p.get("sent") and p["sent"] >= p.get("updated", 0)), "conflict": bool(p.get("conflict"))})
+            return {"today": today, "rows": sorted(rows, key=lambda x: (x["status"] == "done", x["due"] or "9999", x["session"]))}
+
+        @r.get("/annotate/report")
+        def report_page(request: Request):
+            if not serve.user(request).admin:
+                raise HTTPException(403, "admins only")
+            return FileResponse(STATIC / "report.html")
 
     return r
 
@@ -767,7 +815,9 @@ def make_serve_app(rec: Path, serve: Serve, overlap=None, validate=None) -> Fast
             user = serve.user(request)
             serve.check(user, sdir.name, meta)
             return serve.pilot_for(user, sdir.name, rec)
-        app.include_router(pilot_mod.make_router(None, validate, overlap, resolve))
+        def after_log(request: Request, sid: str, minutes: float):
+            serve.note(serve.user(request), sid, minutes=minutes)
+        app.include_router(pilot_mod.make_router(None, validate, overlap, resolve, after_log))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
 
@@ -780,21 +830,44 @@ def serve_main(args, path: Path, is_session: bool, rec: Path) -> None:
         raise SystemExit("--pilot-id, --annotator and --second come from each user's assignment with --serve.")
     if not args.auth:
         raise SystemExit("--serve needs --auth (dev:<id>[:admin] to try it by hand and offline).")
-    directory = Directory.load(args.assignments.resolve() if args.assignments else None)
+    state = (args.state or Path(".annotator")).resolve()
     tls = bool(args.ssl_certfile and args.ssl_keyfile)
     if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
         raise SystemExit("--ssl-certfile and --ssl-keyfile go together.")
     if args.public_url and not args.public_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
         raise SystemExit("--public-url must be https:// (the reset link carries a secret).")
-    auth = auth_mod.parse_auth(args.auth, args.host, directory, args.state, args.public_url, tls or args.behind_proxy)
+    client = None
+    if args.auth == "scheduler":   # sign-in, assignments and names from the scheduler; no --assignments file
+        from tools import schedule_client as sc
+        from tools.login import SchedulerAuth
+        if args.assignments:
+            raise SystemExit("--auth scheduler takes the assignments from the scheduler: drop --assignments.")
+        if not args.public_url:
+            raise SystemExit("--auth scheduler needs --public-url: the scheduler sends people back to it.")
+        if args.host not in auth_mod.LOOPBACK and not (tls or args.behind_proxy):
+            raise SystemExit(f"--auth scheduler on {args.host} needs HTTPS: --ssl-certfile/--ssl-keyfile, or --behind-proxy.")
+        settings = sc.load_settings(state)
+        if not settings:
+            raise SystemExit(f"No scheduler settings: set ANNOTATOR_SCHEDULE_URL, ANNOTATOR_API_TOKEN and ANNOTATOR_AUTH_SECRET, or write {state / 'scheduler.json'}.\n"
+                             "  To try it without the real scheduler: python -m tools.stub_scheduler --data stub.json --public-url <this server's address>")
+        client = sc.Client(sc.urllib_transport(settings))
+        directory = sc.SchedulerDirectory(client, rec, state)
+        if directory.error:
+            print(f"  Scheduler not reachable yet ({directory.error}): using the last answer, if any.")
+        auth = SchedulerAuth(settings, args.public_url)
+    else:
+        directory = Directory.load(args.assignments.resolve() if args.assignments else None)
+        auth = auth_mod.parse_auth(args.auth, args.host, directory, state, args.public_url, tls or args.behind_proxy)
     pilot_dir = args.pilot.resolve() if args.pilot else None
     overlap = validate = None
     if pilot_dir:
-        if not args.assignments:
-            raise SystemExit("--serve --pilot needs --assignments: they say who works on which pilot session, as primary or second.")
+        if not (args.assignments or client):
+            raise SystemExit("--serve --pilot needs assignments (--assignments, or the scheduler's): they say who works on which pilot session, as primary or second.")
         overlap, validate = pilot_mod.import_corpus(args.corpus)
-    serve = Serve(auth, directory, pilot_dir)
+    progress = Progress(state, client)   # always kept here; sent to the scheduler when there is one
+    serve = Serve(auth, directory, pilot_dir, progress)
     app = make_serve_app(rec, serve, overlap, validate)
+    progress.start()
 
     shown = "localhost" if args.host in auth_mod.LOOPBACK else args.host
     print(f"\n  Shared annotator: http{'s' if tls else ''}://{shown}:{args.port}/annotate\n"

@@ -30,16 +30,61 @@ MAX_FAILS, FAIL_WINDOW = 5, 600
 STATIC = Path(__file__).parent.parent / "static"
 
 
-class AccountsAuth:
+class CookieSessions:
+    """Random session tokens kept in this process (a restart signs everyone out), sent as an HttpOnly cookie."""
+
+    def __init__(self):
+        self._sessions: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    def _who(self, request: Request) -> str | None:
+        tok = request.cookies.get(COOKIE)
+        if not tok:
+            return None
+        key = _token_hash(tok)
+        with self._lock:
+            s = self._sessions.get(key)
+            if s and s["exp"] < time.time():
+                self._sessions.pop(key, None)
+                s = None
+        return s["who"] if s else None
+
+    def _start(self, who: str) -> str:
+        tok = secrets.token_urlsafe(32)
+        with self._lock:
+            self._sessions[_token_hash(tok)] = {"who": who, "exp": time.time() + SESSION_TTL}
+        return tok
+
+    def _end(self, request: Request) -> None:
+        tok = request.cookies.get(COOKIE)
+        if tok:
+            with self._lock:
+                self._sessions.pop(_token_hash(tok), None)
+
+    def _end_all(self, who: str) -> None:
+        with self._lock:
+            for k in [k for k, s in self._sessions.items() if s["who"] == who]:
+                del self._sessions[k]
+
+    @staticmethod
+    def _secure(request: Request) -> bool:
+        return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+
+    def _cookie(self, resp, request: Request, who: str):
+        resp.set_cookie(COOKIE, self._start(who), max_age=SESSION_TTL, httponly=True, samesite="lax", secure=self._secure(request), path="/")
+        return resp
+
+
+class AccountsAuth(CookieSessions):
     login_url = "/auth/login"
     public_paths = ("/auth/login", "/auth/config", "/auth/forgot", "/auth/reset")
     allowed_when_must_change = ("/auth/me", "/auth/password", "/auth/logout")
 
     def __init__(self, accounts: Accounts, smtp: mailer.Smtp | None = None, public_url: str = "",
                  send: Callable[[mailer.Smtp, str, str, str], None] = mailer.send, background: bool = True):
+        super().__init__()
         self.accounts, self.smtp, self.public_url = accounts, smtp, public_url.rstrip("/")
         self.send, self.background = send, background
-        self._sessions: dict[str, dict] = {}
         self._fails: dict[str, list[float]] = defaultdict(list)
         self._asked: dict[str, list[float]] = defaultdict(list)
         self._lock = threading.Lock()
@@ -50,30 +95,11 @@ class AccountsAuth:
 
     # ---- who ----
     def resolve(self, request: Request) -> User | None:
-        tok = request.cookies.get(COOKIE)
-        if not tok:
-            return None
-        key = _token_hash(tok)
-        with self._lock:
-            s = self._sessions.get(key)
-            if s and s["exp"] < time.time():
-                self._sessions.pop(key, None)
-                s = None
-        u = self.accounts.get(s["email"]) if s else None   # looked up each time: a removed or changed account takes effect at once
+        email = self._who(request)
+        u = self.accounts.get(email) if email else None   # looked up each time: a removed or changed account takes effect at once
         if not u:
             return None
         return User(u["id"], u["code"], u["name"], u["role"], must_change=bool(u.get("must_change")))
-
-    def _start(self, email: str) -> str:
-        tok = secrets.token_urlsafe(32)
-        with self._lock:
-            self._sessions[_token_hash(tok)] = {"email": email, "exp": time.time() + SESSION_TTL}
-        return tok
-
-    def _end_all(self, email: str) -> None:
-        with self._lock:
-            for k in [k for k, s in self._sessions.items() if s["email"] == email]:
-                del self._sessions[k]
 
     # ---- throttling ----
     def _slowed(self, table: dict, key: str, limit: int, window: float) -> bool:
@@ -88,9 +114,6 @@ class AccountsAuth:
 
     # ---- routes ----
     def install_routes(self, app: FastAPI) -> None:
-        def https(request: Request) -> bool:
-            return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-
         def ip(request: Request) -> str:
             return request.client.host if request.client else "?"
 
@@ -115,16 +138,11 @@ class AccountsAuth:
                 return JSONResponse({"detail": "Wrong email or password."}, status_code=401)
             for k in keys:
                 self._fails.pop(k, None)
-            resp = JSONResponse({"ok": True, "must_change": bool(u.get("must_change"))})
-            resp.set_cookie(COOKIE, self._start(u["email"]), max_age=SESSION_TTL, httponly=True, samesite="lax", secure=https(request), path="/")
-            return resp
+            return self._cookie(JSONResponse({"ok": True, "must_change": bool(u.get("must_change"))}), request, u["email"])
 
         @app.post("/auth/logout")
         def logout(request: Request):
-            tok = request.cookies.get(COOKIE)
-            if tok:
-                with self._lock:
-                    self._sessions.pop(_token_hash(tok), None)
+            self._end(request)
             resp = JSONResponse({"ok": True})
             resp.delete_cookie(COOKIE, path="/")
             return resp
@@ -182,3 +200,83 @@ class AccountsAuth:
                 raise HTTPException(400, "This link has expired or was already used. Ask for a new one.")
             self._end_all(email)
             return {"ok": True}
+
+
+# ---------------- the scheduler's Google sign-in ----------------
+STATE_COOKIE = "an_state"
+ROLE_MAP = {"ANNOTATOR": "annotator", "ADMIN": "admin"}
+
+
+class SchedulerAuth(CookieSessions):
+    """Sign in through the scheduler (multitalker-recorder PR #8's Auth.js + Google): this server never sees a Google credential.
+
+    GET /auth/login           -> a random `state` goes into a short cookie and the person is sent to
+                                 {scheduler}/annotator/launch?return=<public-url>/auth/callback&state=...
+    GET /auth/callback?token&state -> the scheduler sends them back with a short-lived HS256 token (tools.jwtlite) that
+                                 carries the same state as `nonce`; it is accepted once, for this browser only, and only
+                                 for the roles ANNOTATOR and ADMIN. Then a session cookie of our own starts.
+    The callback address comes from --public-url, never from the request, and a return address that is not ours is never used.
+    """
+    login_url = "/auth/login"
+    public_paths = ("/auth/login", "/auth/callback", "/auth/config")
+    allowed_when_must_change = ()
+
+    def __init__(self, settings, public_url: str, verifier=None):
+        from tools.jwtlite import Verifier
+        super().__init__()
+        self.settings, self.public_url = settings, public_url.rstrip("/")
+        self.verifier = verifier or Verifier(settings.secret, self.public_url)
+        self._users: dict[str, User] = {}
+
+    def resolve(self, request: Request) -> User | None:
+        who = self._who(request)
+        return self._users.get(who) if who else None
+
+    def install_routes(self, app: FastAPI) -> None:
+        from fastapi.responses import PlainTextResponse, RedirectResponse
+        from urllib.parse import quote
+        from tools.auth import CODE_RE
+        from tools.jwtlite import Invalid
+        import hashlib
+
+        @app.get("/auth/config")
+        def config():
+            return {"reset": False}
+
+        @app.get("/auth/login")
+        def login(request: Request):
+            state = secrets.token_urlsafe(24)
+            resp = RedirectResponse(f"{self.settings.url}/annotator/launch?return={quote(self.public_url + '/auth/callback', safe='')}&state={state}")
+            resp.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, samesite="lax", secure=self._secure(request), path="/auth")
+            return resp
+
+        @app.get("/auth/callback")
+        def callback(request: Request, token: str = "", state: str = ""):
+            cookie = request.cookies.get(STATE_COOKIE, "")
+            try:
+                if not cookie or state != cookie:
+                    raise Invalid("state does not match this browser")
+                claims = self.verifier.verify(token, cookie)
+            except Invalid as e:
+                log.warning("sign-in refused: %s", e)
+                return PlainTextResponse("Sign-in failed. Start again from the sign-in page.", status_code=401)
+            role = ROLE_MAP.get(str(claims.get("role") or "").upper())
+            if not role:
+                log.warning("sign-in refused: role %r is not an annotator", claims.get("role"))
+                return PlainTextResponse("This account has no annotator role. Ask an admin to give it to you.", status_code=403)
+            uid = claims["sub"]
+            code = str(claims.get("code") or uid)
+            if not CODE_RE.fullmatch(code):   # a long or odd id still needs a file-name-safe code
+                code = "u" + hashlib.sha1(uid.encode()).hexdigest()[:20]
+            who = f"scheduler:{uid}"
+            self._users[who] = User(uid, code, str(claims.get("name") or claims.get("email") or uid)[:80], role)
+            resp = RedirectResponse("/annotate")
+            resp.delete_cookie(STATE_COOKIE, path="/auth")
+            return self._cookie(resp, request, who)
+
+        @app.post("/auth/logout")
+        def logout(request: Request):
+            self._end(request)
+            resp = JSONResponse({"ok": True})
+            resp.delete_cookie(COOKIE, path="/")
+            return resp

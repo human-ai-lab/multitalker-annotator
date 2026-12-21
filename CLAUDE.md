@@ -55,7 +55,9 @@ HTTP API tests.
   (`Serve.pilot_for` builds a `Pilot` per request; the closure-bound `pilot` of `make_router` is only the local mode) and
   which transcript file is theirs (`transcript_<code>`). `auth.install` is the login gate and cross-site check; its only
   backends: `dev:<id>` (loopback only) and `accounts` (`accounts.py` store + `login.py` routes + `mailer.py`; passwords only as scrypt hashes,
-  reset tokens only as hashes, SMTP credentials only from env or a chmod-600 `.annotator/smtp.json`, never logged or shown). `Directory` (`--assignments FILE`) is the offline stand-in for the scheduler.
+  reset tokens only as hashes, SMTP credentials only from env or a chmod-600 `.annotator/smtp.json`, never logged or shown). `Directory` (`--assignments FILE`) is the offline stand-in for the scheduler; `schedule_client.SchedulerDirectory` is the live one
+  (background refresh, last answer cached). `--auth scheduler` = `login.SchedulerAuth` (token hand-off, `jwtlite`); `progress.Progress` records and reports
+  per-assignment status. The scheduler side is only proposed (comment on recorder PR #8): develop against `tools/stub_scheduler.py`, and keep the two in step.
 - `fsio.py`: every write of the annotator's own files goes through here (atomic temp+rename, `.bak1..3`, "missing =
   new but unreadable ≠ new" via `Unreadable`, `recover`). Don't write `transcript.json` / `work_*.json` any other way.
 - `reading.py`: yomigana/romaji drafts via fugashi + unidic-lite (optional; the page degrades to manual typing).
