@@ -326,8 +326,9 @@ def session_main(a) -> None:
     by_level = pauses and not any(AI_RE.fullmatch(d) for d in wearers)
     if pauses:
         print("Note: these segments come from pauses in each track, so crosstalk can make the same speech appear as a segment on both tracks (and be\n"
-              "transcribed twice). With strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances` (recorder repo) first, which reject\n"
-              "crosstalk, and then run this again.")
+              "transcribed twice). With strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances` (recorder repo) first, and then run\n"
+              "this again. Their segments reduce crosstalk only where the microphone levels tell the speakers apart; where voices reach both\n"
+              "mics at similar levels, some crosstalk remains.")
     if by_level and focus:
         print("Voiceprints are made from a level comparison, not from those segments (each track has everyone's): only stretches where one speaker's\n"
               "mic is clearly the loudest count as that speaker's alone (the rule of tools.draft_rttm). Nobody is alone where voices reach both mics\n"
