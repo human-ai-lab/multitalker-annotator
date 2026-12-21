@@ -55,7 +55,8 @@ HTTP API tests.
 - `reading.py`: yomigana/romaji drafts via fugashi + unidic-lite (optional; the page degrades to manual typing).
 - `asr_draft.py`: first-draft ASR (whisper / sherox / haas). Pilot mode writes `PILOT/<id>/draft.json` once and refuses
   to overwrite; default mode writes `asr_draft.json` for the segments Auto-segment *will* make. Haas runs per-speaker
-  focus mode with voiceprints taken from solo regions of `vad.json`.
+  focus mode with voiceprints taken from solo regions of `vad.json` (pilot) or, in default mode with pause-based segments and several wearers,
+  from `level_segments` (a copy of `draft_rttm`'s per-frame level rule; `tests/test_asr_default.py` checks the two agree).
 - `draft_rttm.py`, `utterances.py`, `static/emotions.js`, `static/app.css`: **verbatim copies of the recorder's files**.
   `tests/test_recorder_compat.py` fails if they drift (emotion ids are shared data). Edit them in the recorder repo
   and copy over; don't diverge here.

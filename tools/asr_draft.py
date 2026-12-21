@@ -30,8 +30,10 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy.ndimage import median_filter
 
 from tools.common import ROOM_MICS, load_session
+from tools.draft_rttm import AI_RE, frame_energy_db, segments as active_runs
 from tools.pilot import FLAG, device_map, merge_turns, sha1_file
 
 SR = 16000
@@ -133,6 +135,42 @@ def solo_regions(segs: list[dict], spk: str, margin: float = SOLO_MARGIN_S) -> l
         if pos < g["end"]:
             out.append((pos, g["end"]))
     return sorted((a, b) for a, b in out if b - a >= PIECE_MIN_S)
+
+
+LEVEL_SNR_DB = 12.0         # tools.draft_rttm's defaults: a speaker is talking when their channel is this far above its own noise floor ...
+LEVEL_OVERLAP_DB = 6.0      # ... and within this many dB of the loudest channel
+LEVEL_MIN_DUR_S, LEVEL_MIN_GAP_S = 0.25, 0.30
+
+
+def level_segments(paths: dict[str, Path]) -> list[dict]:
+    """Who is talking when, from the levels of the close-talk tracks alone: for every 20 ms frame, the rule of tools.draft_rttm
+    (recorder repo; the copy here must not change). Each channel is normalised by its own noise floor (10th percentile of its levels,
+    so iPads with different gains compare fairly); a speaker counts as talking when well above that floor and within LEVEL_OVERLAP_DB
+    of the loudest channel. Another person's voice reaching this mic is far below the wearer's own in their mic and is rejected; real
+    overlap, and bleed as loud as the wearer's own voice, keep both speakers active, which is what stops either being used for a voiceprint.
+    Returns segments in solo_regions' format. The tracks must be on one timeline (aligned)."""
+    devs = sorted(paths)
+    levels = [frame_energy_db(paths[d], None)[0] for d in devs]
+    n = min(len(e) for e in levels)
+    if n == 0:
+        return []
+    E = np.stack([e[:n] for e in levels])
+    snr = E - np.percentile(E, 10, axis=1, keepdims=True)
+    active = (snr > LEVEL_SNR_DB) & (snr >= snr.max(axis=0, keepdims=True) - LEVEL_OVERLAP_DB)
+    active = median_filter(active.astype(np.uint8), size=(1, 7)) > 0
+    return [{"speaker_id": d, "start": float(s), "end": float(e)}
+            for d, act in zip(devs, active) for s, e in active_runs(act, LEVEL_MIN_DUR_S, LEVEL_MIN_GAP_S)]
+
+
+def within(regions: list[tuple[float, float]], spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """The parts of `regions` that lie inside `spans` (pieces shorter than PIECE_MIN_S dropped)."""
+    out = []
+    for a, b in regions:
+        for c, d in spans:
+            lo, hi = max(a, c), min(b, d)
+            if hi - lo >= PIECE_MIN_S:
+                out.append((lo, hi))
+    return sorted(set(out))
 
 
 def enrollment_clip(track: np.ndarray, regions: list[tuple[float, float]], max_s: float = ENROLL_MAX_S) -> np.ndarray:
@@ -252,6 +290,18 @@ def cut_and_transcribe(a, transcribe, x: np.ndarray, spk: str, start: float, end
     return text, None
 
 
+def audio_snapshot(base: Path, files: dict[str, Path]) -> tuple:
+    """What the aligned timeline is made of right now: the alignment and the size and time of every track. tools.align writes both, and a draft
+    made from some tracks read before it and some after (the levels, the segments and the transcribed audio are separate reads) is of no audio."""
+    def stat(f: Path):
+        try:
+            st = f.stat()
+            return st.st_size, st.st_mtime_ns
+        except OSError:
+            return None
+    return sha1_file(base / "alignment.json"), {d: stat(f) for d, f in files.items()}
+
+
 def session_main(a) -> None:
     """Default mode (no --pilot): text for the segments that Auto-segment on the page will make, written to asr_draft.json next to
     transcript.json. The page attaches it where the boundaries are the same and marks it 'ASR, not checked yet'."""
@@ -264,20 +314,39 @@ def session_main(a) -> None:
     if tl == "raw" and len(files) > 1:
         sys.exit(f"{a.session} has {len(files)} tracks and is not aligned: run `python -m tools.align {a.session}` first, "
                  "or the segments of different tracks would not be on one clock.")
+    before = audio_snapshot(base, files)
     drafted = annotate.draft(a.session, meta, tl, base, list(files))
     rows = drafted["segments"]
     if not rows:
         sys.exit("No speech was found to draft text for.")
-    if drafted["source"] == "silence" and len({r["device"] for r in rows} - set(ROOM_MICS)) > 1:
-        print("Note: these segments come from pauses in each track, so crosstalk can make the same speech appear on both. Focus mode picks each\n"
-              "speaker's voiceprint from where only they have a segment: with strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances`\n"
-              "(recorder repo) first, which reject crosstalk, and then run this again.")
+    wearers = [d for d in files if d not in ROOM_MICS]      # the close-talk tracks: the ones whose levels can be compared
+    focus = a.engine == "haas" and not a.no_focus
+    pauses = drafted["source"] == "silence" and len(wearers) > 1
+    # a clean AI loopback track is digital silence between turns: draft_rttm compares it with its own rule, which is not the one here
+    by_level = pauses and not any(AI_RE.fullmatch(d) for d in wearers)
+    if pauses:
+        print("Note: these segments come from pauses in each track, so crosstalk can make the same speech appear as a segment on both tracks (and be\n"
+              "transcribed twice). With strong crosstalk run `python -m tools.draft_rttm` and `tools.utterances` (recorder repo) first, which reject\n"
+              "crosstalk, and then run this again.")
+    if by_level and focus:
+        print("Voiceprints are made from a level comparison, not from those segments (each track has everyone's): only stretches where one speaker's\n"
+              "mic is clearly the loudest count as that speaker's alone (the rule of tools.draft_rttm). Nobody is alone where voices reach both mics\n"
+              "at similar levels, or on a mic so quiet that it never rises 12 dB above its own noise floor; a speaker with too little solo speech is\n"
+              "transcribed without focus (said below).")
     tracks = {dev: load_16k(files[dev]) for dev in sorted({r["device"] for r in rows})}
     enroll = {}
-    if a.engine == "haas" and not a.no_focus:
+    if focus:
         # a room mic hears everyone: its segments are not "somebody else talking" and must not shrink the speakers' solo speech
         segs = [{"speaker_id": r["device"], "start": r["start"], "end": r["end"]} for r in rows if r["device"] not in ROOM_MICS]
-        enroll = {dev: enrollment_clip(x, solo_regions(segs, dev)) for dev, x in tracks.items() if dev not in ROOM_MICS}
+        if by_level:    # pause-based segments of several speakers: ask the levels who is talking, not the segments (each track has them all)
+            levels = level_segments({d: files[d] for d in wearers})
+            # and enrol only from stretches that are also a segment of this speaker's track: the pause detector leaves out the sync chirps
+            # and quiet stretches, which the levels alone would take for the loudest mic's talking (a loud cough or a clap that the pause detector
+            # also takes for a segment still gets in: nothing here tells speech from other sound)
+            spans = {dev: [(r["start"], r["end"]) for r in rows if r["device"] == dev] for dev in tracks}
+            enroll = {dev: enrollment_clip(x, within(solo_regions(levels, dev), spans[dev])) for dev, x in tracks.items() if dev not in ROOM_MICS}
+        else:
+            enroll = {dev: enrollment_clip(x, solo_regions(segs, dev)) for dev, x in tracks.items() if dev not in ROOM_MICS}
     transcribe, asr_info = make_transcriber(a, enroll)
     out_rows = []
     for i, r in enumerate(rows, 1):
@@ -287,11 +356,14 @@ def session_main(a) -> None:
     unfocused = [k for k, v in (asr_info.get("focus_by_speaker") or {}).items() if not v]
     if unfocused:
         print(f"Without focus (their segments may hold the other person's voice, check them closely): {', '.join(unfocused)}.")
+    if audio_snapshot(base, files) != before:
+        sys.exit(f"The audio or the alignment of {a.session} changed while this was running (tools.align?): the segments, the levels and the text "
+                 "would come from different audio, so nothing was written. Run it again.")
     out = base / annotate.ASR_DRAFT
     replaced = out.exists()
     # alignment_sha1: the page ignores this text once the session has been aligned again (its boundaries no longer mean the same audio)
     source = {"segments_from": drafted["source"], "timeline": tl, "recorder_session": meta.get("session_id"),
-              "alignment_sha1": sha1_file(base / "alignment.json") if tl == "aligned" else None}
+              "alignment_sha1": before[0] if tl == "aligned" else None}
     doc = {"asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"), "source": source, "segments": out_rows}
     annotate.fsio.write_atomic(out, json.dumps(doc, ensure_ascii=False, indent=1))
     print(f"{'Replaced' if replaced else 'Wrote'} {out}: {len(out_rows)} segments ({sum(not g['text'] for g in out_rows)} with no text). "
