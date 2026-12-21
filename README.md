@@ -138,8 +138,11 @@ then made from a **level comparison** instead: each track is measured against it
 fairly), and a stretch counts as one speaker's alone when only their track is within 6 dB of the loudest one: the same per-frame rule as
 `tools.draft_rttm`, which is why running that first changes nothing for the voiceprints. The segments that get transcribed are the same as
 before, which means that with strong crosstalk the pauses still make a segment of the same speech on every track (and so two texts): for any engine, run
-`tools.draft_rttm` and `tools.utterances` first (see above), their segments reject crosstalk. Where both voices reach both mics at levels within about 6 dB of each other nobody is alone: that speaker is transcribed without
-focus, and the run says so.
+`tools.draft_rttm` and `tools.utterances` first (see above): their segments reject crosstalk, but only where the level comparison can tell the
+tracks apart. Where both voices reach both mics at levels within about 6 dB of each other it cannot, `draft_rttm` keeps both tracks active, and the
+same speech stays on both (and is transcribed twice). There nobody is alone either: those speakers are transcribed without focus, and the run says so.
+The voiceprint is taken from stretches that are both a segment of that speaker's own track and the loudest mic; nothing tells speech from other
+loud sound there, so a cough or a clap that the pause detector made a segment of can end up in it.
 
 With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
 

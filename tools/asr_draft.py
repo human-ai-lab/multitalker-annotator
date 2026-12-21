@@ -290,6 +290,18 @@ def cut_and_transcribe(a, transcribe, x: np.ndarray, spk: str, start: float, end
     return text, None
 
 
+def audio_snapshot(base: Path, files: dict[str, Path]) -> tuple:
+    """What the aligned timeline is made of right now: the alignment and the size and time of every track. tools.align writes both, and a draft
+    made from some tracks read before it and some after (the levels, the segments and the transcribed audio are separate reads) is of no audio."""
+    def stat(f: Path):
+        try:
+            st = f.stat()
+            return st.st_size, st.st_mtime_ns
+        except OSError:
+            return None
+    return sha1_file(base / "alignment.json"), {d: stat(f) for d, f in files.items()}
+
+
 def session_main(a) -> None:
     """Default mode (no --pilot): text for the segments that Auto-segment on the page will make, written to asr_draft.json next to
     transcript.json. The page attaches it where the boundaries are the same and marks it 'ASR, not checked yet'."""
@@ -302,6 +314,7 @@ def session_main(a) -> None:
     if tl == "raw" and len(files) > 1:
         sys.exit(f"{a.session} has {len(files)} tracks and is not aligned: run `python -m tools.align {a.session}` first, "
                  "or the segments of different tracks would not be on one clock.")
+    before = audio_snapshot(base, files)
     drafted = annotate.draft(a.session, meta, tl, base, list(files))
     rows = drafted["segments"]
     if not rows:
@@ -328,7 +341,8 @@ def session_main(a) -> None:
         if by_level:    # pause-based segments of several speakers: ask the levels who is talking, not the segments (each track has them all)
             levels = level_segments({d: files[d] for d in wearers})
             # and enrol only from stretches that are also a segment of this speaker's track: the pause detector leaves out the sync chirps
-            # and what is not speech, which the levels alone would take for the loudest mic's talking
+            # and quiet stretches, which the levels alone would take for the loudest mic's talking (a loud cough or a clap that the pause detector
+            # also takes for a segment still gets in: nothing here tells speech from other sound)
             spans = {dev: [(r["start"], r["end"]) for r in rows if r["device"] == dev] for dev in tracks}
             enroll = {dev: enrollment_clip(x, within(solo_regions(levels, dev), spans[dev])) for dev, x in tracks.items() if dev not in ROOM_MICS}
         else:
@@ -342,11 +356,14 @@ def session_main(a) -> None:
     unfocused = [k for k, v in (asr_info.get("focus_by_speaker") or {}).items() if not v]
     if unfocused:
         print(f"Without focus (their segments may hold the other person's voice, check them closely): {', '.join(unfocused)}.")
+    if audio_snapshot(base, files) != before:
+        sys.exit(f"The audio or the alignment of {a.session} changed while this was running (tools.align?): the segments, the levels and the text "
+                 "would come from different audio, so nothing was written. Run it again.")
     out = base / annotate.ASR_DRAFT
     replaced = out.exists()
     # alignment_sha1: the page ignores this text once the session has been aligned again (its boundaries no longer mean the same audio)
     source = {"segments_from": drafted["source"], "timeline": tl, "recorder_session": meta.get("session_id"),
-              "alignment_sha1": sha1_file(base / "alignment.json") if tl == "aligned" else None}
+              "alignment_sha1": before[0] if tl == "aligned" else None}
     doc = {"asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"), "source": source, "segments": out_rows}
     annotate.fsio.write_atomic(out, json.dumps(doc, ensure_ascii=False, indent=1))
     print(f"{'Replaced' if replaced else 'Wrote'} {out}: {len(out_rows)} segments ({sum(not g['text'] for g in out_rows)} with no text). "

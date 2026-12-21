@@ -155,6 +155,33 @@ def test_running_again_replaces_the_file(tmp_path, monkeypatch, capsys):
     assert json.loads((base / "asr_draft.json").read_text())["asr"]["mode"] == "intended" and "Replaced" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("change", ["audio", "alignment"])
+def test_a_session_realigned_while_this_runs_gets_no_draft(tmp_path, monkeypatch, change):
+    FakeHaas(monkeypatch)
+    sdir, base = make_crosstalk(tmp_path, -30)          # pauses + level comparison: the levels are read apart from the audio that is transcribed
+    real = D.level_segments
+
+    def realigned(paths):
+        out = real(paths)           # read before; tools.align rewrites the tracks (or the alignment) right after
+        if change == "audio":
+            sf.write(str(base / "spk2.wav"), np.zeros(SR * 40, np.float32), SR)
+        else:
+            (base / "alignment.json").write_text(json.dumps({"start_chirp_at_s": 0.9}))
+        return out
+    monkeypatch.setattr(D, "level_segments", realigned)
+    with pytest.raises(SystemExit) as e:
+        run(monkeypatch, sdir, "--engine", "haas")
+    assert "changed while this was running" in str(e.value) and not (base / "asr_draft.json").exists()
+
+
+def test_the_fingerprint_is_the_alignment_the_audio_was_read_with(tmp_path, monkeypatch):
+    FakeHaas(monkeypatch)
+    sdir, base = make_default(tmp_path)
+    (base / "alignment.json").write_text(json.dumps({"start_chirp_at_s": 0.5}))
+    run(monkeypatch, sdir, "--engine", "haas")
+    assert json.loads((base / "asr_draft.json").read_text())["source"]["alignment_sha1"] == D.sha1_file(base / "alignment.json")
+
+
 def test_several_unaligned_tracks_are_refused(tmp_path, monkeypatch):
     FakeHaas(monkeypatch)
     sdir, _ = make_default(tmp_path, aligned=False)
