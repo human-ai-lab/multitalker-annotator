@@ -1041,7 +1041,7 @@ function rowEl(s) {
       <button class="an-rowplay" data-act="play" tabindex="-1" title="Play this segment">▶</button>
       <span class="an-time"></span><span class="an-who"></span><button class="an-flag" data-act="rev" tabindex="-1" hidden></button>
       <button class="an-flag" data-act="asr" tabindex="-1" hidden title="This text is still the ASR draft. Listen and correct it, or click if it is right.">⚠ ASR text: check</button>
-      <select class="an-emo" tabindex="-1" aria-label="Emotion" title="The emotion of this segment (number keys 1–${Math.min(9, EMOTIONS.length)} when it is selected)"></select>
+      <select class="an-emo" tabindex="-1" aria-label="Emotion"></select>
       <span class="an-aff" hidden title="Ratings set in the side panel (1–9). Affective: V valence, A arousal · Cognitive: E engagement, L cognitive load, C certainty · Social: D dominance, R rapport, P politeness"></span>
     </div>
     <div class="an-fields"></div>
@@ -1051,6 +1051,7 @@ function rowEl(s) {
       <button data-act="merge" tabindex="-1" title="Join with this speaker's next segment (M)">Merge ↓</button>
       <button data-act="del" class="del" tabindex="-1" title="Delete this segment (Delete)">Delete</button>
     </div>`;
+  row.querySelector(".an-emo").title = `The emotion of this segment (number keys 1–${Math.min(9, EMOTIONS.length)} when it is selected)`;
   setTime(row, s);
   if (tracks.length > 1) row.querySelector(".an-who").textContent = tr.speaker;
   showEmotion(row, s);
