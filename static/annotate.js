@@ -932,14 +932,24 @@ cv.addEventListener("dblclick", (e) => {
   playSeg(h.seg);
 });
 
-scroller.addEventListener("scroll", draw, { passive: true });
+// The track names and the lanes scroll together. `syncedTo` marks a position set from here: its scroll event arrives late,
+// and answering it would pull the other side back in the middle of a smooth scroll.
+const syncedTo = new Map();
+function syncScroll(from, to) {
+  if (syncedTo.get(from) === from.scrollTop) return;
+  syncedTo.delete(from);
+  to.scrollTop = from.scrollTop;
+  syncedTo.set(to, to.scrollTop);
+  if (from.scrollTop - to.scrollTop > 1) from.scrollTop = to.scrollTop;  // no further than the other side can go
+}
+scroller.addEventListener("scroll", () => { syncScroll(scroller, $("gutter")); draw(); }, { passive: true });
+$("gutter").addEventListener("scroll", () => syncScroll($("gutter"), scroller), { passive: true });
 scroller.addEventListener("wheel", (e) => {
   if (e.ctrlKey || e.metaKey) {  // pinch, or Ctrl/⌘ + wheel: zoom around the cursor
     e.preventDefault();
     setZoom(pps * Math.exp(-e.deltaY * 0.01), e.clientX - cv.getBoundingClientRect().left);
   } else if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {  // a plain mouse wheel scrolls along the recording
-    const tl = scroller.parentElement;
-    if (tl.scrollHeight <= tl.clientHeight) {
+    if (scroller.scrollHeight <= scroller.clientHeight) {
       e.preventDefault();
       scroller.scrollLeft += e.deltaY;
     }
@@ -979,14 +989,15 @@ function showFlag(row, s) {
     b.title = "This text was written by the speech recognizer. Listen, correct it, then mark it checked (R).";
     return;
   }
+  row.querySelector('[data-act="asr"]').hidden = !s.asr || task === "segmentation_review";   // that task is about the edges
   b.hidden = !s.flag;
   b.textContent = s.reviewed ? "✓ reviewed" : "⚠ check: crosstalk";
   b.classList.toggle("done", !!s.reviewed);
   b.title = s.reviewed ? "Reviewed. Click to put it back in the queue." : "VAD flagged crosstalk here. Fix the edges, delete or add speech, then mark it reviewed (R).";
 }
 
-function setAsrChecked(s) {  // the default page: the annotator has listened to the drafted text and corrected it where needed
-  if (PILOT || !s || !s.asr) return;
+function setAsrChecked(s) {  // the annotator has listened to the drafted text and corrected it where needed
+  if (!s || !s.asr) return;
   pushUndo();
   s.asr = false;
   showFlag(rowOf(s.id), s);
@@ -1029,6 +1040,7 @@ function rowEl(s) {
     <div class="an-meta">
       <button class="an-rowplay" data-act="play" tabindex="-1" title="Play this segment">▶</button>
       <span class="an-time"></span><span class="an-who"></span><button class="an-flag" data-act="rev" tabindex="-1" hidden></button>
+      <button class="an-flag" data-act="asr" tabindex="-1" hidden title="This text is still the ASR draft. Listen and correct it, or click if it is right.">⚠ ASR text: check</button>
       <select class="an-emo" tabindex="-1" aria-label="Emotion" title="The emotion of this segment (number keys 1–${Math.min(9, EMOTIONS.length)} when it is selected)"></select>
       <span class="an-aff" hidden title="Ratings set in the side panel (1–9). Affective: V valence, A arousal · Cognitive: E engagement, L cognitive load, C certainty · Social: D dominance, R rapport, P politeness"></span>
     </div>
@@ -1152,10 +1164,10 @@ function renderList() {
 }
 
 function progress() {
-  const asrLeft = PILOT ? 0 : segs.filter((s) => s.asr && s.text.trim()).length;   // drafted text nobody has checked is not "transcribed" yet
+  const asrLeft = segs.filter((s) => s.asr && s.text.trim()).length;   // drafted text nobody has checked is not "transcribed" yet
   const done = segs.filter((s) => s.text.trim()).length - asrLeft;
   const left = PILOT ? segs.filter(needsReview).length : 0;
-  $("progress").textContent = segs.length ? `${done} / ${segs.length} transcribed` + (PILOT ? ` · ${left} flagged to review` : asrLeft ? ` · ${asrLeft} ASR text to check` : "") : "";
+  $("progress").textContent = segs.length ? `${done} / ${segs.length} transcribed` + (asrLeft ? ` · ${asrLeft} ASR text to check` : "") + (PILOT ? ` · ${left} flagged to review` : "") : "";
   if (PILOT) pilotRefresh();
 }
 
@@ -1181,10 +1193,19 @@ function select(id, { reveal = true } = {}) {
     if (reveal) {
       const a = s.start * pps - scroller.scrollLeft, b = s.end * pps - scroller.scrollLeft;
       if (a < 0 || b > W) scroller.scrollLeft = s.start * pps - Math.min(120, W * 0.2);
+      showLane(s.device);
     }
   }
   renderAffect();
   draw();
+}
+
+function showLane(dev) {  // when the lanes do not all fit, bring this one into view
+  const i = tracks.findIndex((tr) => tr.device === dev), top = RULER + i * laneH, view = scroller.clientHeight;
+  if (i < 0) return;
+  if (laneH > view) scroller.scrollTop = top;  // taller than the view: always the same place, or it would jump at every selection
+  else if (top < scroller.scrollTop) scroller.scrollTop = Math.max(top - RULER, top + laneH - view);  // with the ruler, if it fits
+  else if (top + laneH > scroller.scrollTop + view) scroller.scrollTop = top + laneH - view;
 }
 
 function step(dir, field, andPlay) {
@@ -1378,7 +1399,7 @@ list.addEventListener("click", (e) => {
   }
   if (!act) { if (sel !== s.id) select(s.id); return; }
   if (act !== "del") select(s.id);
-  if (act === "rev" && !PILOT) return setAsrChecked(s);
+  if (act === "asr" || (act === "rev" && !PILOT)) return setAsrChecked(s);
   if (act === "rev") { setReviewed(s, !s.reviewed); if (s.reviewed && queueOnly) afterReview(); return; }
   if (act === "play") toggleSeg(s);
   else if (act === "read") { pushUndo(); draftReading(s.id, "text", "", true); }
@@ -1399,6 +1420,7 @@ list.addEventListener("input", (e) => {
   if (f === "kana") { setKana(s, ta.value); renderPitch(row, s); } else s[f] = ta.value;
   grow(ta);
   check(ta.parentElement, f, ta.value);
+  if (PILOT && f === "text" && s.asr) { s.asr = false; showFlag(row, s); }  // corrected by hand: no longer the ASR draft
   if (f === "text") { progress(); draw(); }
   markDirty();
 });
@@ -1525,6 +1547,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "Enter" && s) fieldEl(s.id, "text")?.focus();
   else if (k === "s" && s) split(s);
   else if (k === "m" && s) merge(s);
+  else if (k === "r" && s && PILOT && task === "transcription") textChecked();
   else if (k === "r" && s && PILOT) { setReviewed(s); if (queueOnly) afterReview(); }
   else if (k === "r" && s && !PILOT) setAsrChecked(s);
   else if (/^[1-9]$/.test(k) && s && EMOTIONS[k - 1]) setEmotion(s, EMOTIONS[k - 1].id);
@@ -1634,12 +1657,16 @@ function saveBlocks() {
 async function sendBlocks() {
   if (sending) return;
   sending = true;
+  let why = "";   // the server's reason for not taking a block
   try {
     while (blocks.length) {
       const b = blocks[0], ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 8000);
       let status = 0;
+      why = "";
       try {
-        status = (await fetch(`/api/pilot/s/${encodeURIComponent(sid)}/timelog`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ ...b, as: info.as }), signal: ctl.signal })).status;
+        const r = await fetch(`/api/pilot/s/${encodeURIComponent(sid)}/timelog`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ ...b, as: info.as }), signal: ctl.signal });
+        status = r.status;
+        if (!r.ok) { const d = (await r.json().catch(() => ({}))).detail; why = typeof d === "string" ? d : d?.message || ""; }
       } catch { /* offline or slow: kept, tried again at the next stop or page load */ }
       clearTimeout(t);
       if (status === 400) toast(`The ${b.minutes} min ${TASK_LABEL[b.task] || b.task} block was refused by the server and is dropped. Note it by hand in timelog.csv.`, "err", 12000);
@@ -1651,7 +1678,7 @@ async function sendBlocks() {
   } finally {
     sending = false;
   }
-  if (blocks.length) $("pLogged").textContent = `${blocks.length} timed block(s) not in timelog.csv yet: kept here, sent again at the next stop or reload.`;
+  if (blocks.length) $("pLogged").textContent = `${blocks.length} timed block(s) not in timelog.csv yet: kept here, sent again at the next stop or reload.${why ? ` Reason: ${why}` : ""}`;
 }
 $("pStart").onclick = timerToggle;
 $("pStop").onclick = timerStop;
@@ -1662,6 +1689,12 @@ function afterReview() {  // the selected turn was just marked reviewed in the q
   step(1, null, false);
   dropHiddenSel();
   renderList();
+}
+
+function textChecked() {  // the selected turn's text is right: on to the next one, still typing if we were
+  const inText = !!document.activeElement?.closest?.("#list textarea");
+  setAsrChecked(segById(sel));
+  step(1, inText ? "text" : null, inText);
 }
 
 function switchTask(next, { keepTimer = false } = {}) {
@@ -1689,7 +1722,9 @@ function switchTask(next, { keepTimer = false } = {}) {
     if (first) select(first.id);
     else dropHiddenSel();
   } else if (task === "transcription") {
-    tools.replaceChildren(...TAGS.map((tg) => btn(tg.label, tg.title, () => insertTag(tg))),
+    tools.replaceChildren(
+      btn("✓ Text checked, next (R)", "The selected turn's ASR text is right as it is: count it as transcribed and go to the next. Text you correct counts by itself.", textChecked),
+      ...TAGS.map((tg) => btn(tg.label, tg.title, () => insertTag(tg))),
       Object.assign(document.createElement("small"), { className: "muted", textContent: "Check the draft against the audio. Delete words that belong to a neighbour (bleed)." }));
   } else {
     tools.replaceChildren(btn("Run checks", "corpus validate on what is saved", runQa));

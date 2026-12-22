@@ -272,10 +272,16 @@ opened or saved while it runs.
   `crosstalk_suspect`. Fix the edges, delete false speech, add missed speech, then **✓ Reviewed, next** (`R`).
 - **Transcription**: one text line per turn, starting from `draft.json`. **(F …)**, **(B …)** (Alt+F / Alt+B wrap the
   selection), **(LAUGH)**, **(NOISE)** and **(?)** insert the tags `corpus.text` knows.
+  Draft text nobody has checked shows **⚠ ASR text: check** and does not count as transcribed (on the page, in the session list or in
+  the progress report). Correcting the text clears it; if the draft is right as it is, press **✓ Text checked, next** (`R`) or click the
+  badge. The mark is kept in the work file only, never exported; in a work file from before it existed, all text counts.
 - **QA**: saves what the page shows, then runs `corpus validate` on it and lists the problems; click one to jump to the turn.
   If the save did not go through, nothing is checked.
 - **Timer**: pick a task, Start / Pause / **Stop & log**. A block is appended to `PILOT/timelog.csv` as
-  `annotator,session_id,task,minutes,note`. Changing task stops and logs the running block. **Training** blocks are not logged.
+  `annotator,session_id,task,minutes,note,role`. Changing task stops and logs the running block. **Training** blocks are not logged.
+  `role` is `primary`, or `independent` for a `--second` run; `corpus pilot-report` needs it. A log written before this column is
+  upgraded at the next block (the old file is kept as `timelog.csv.bak1`). A role that cannot be told from that annotator's work
+  file stays empty, and the report names the row: fill it in by hand.
   A block the server did not accept (offline, slow) is kept in the browser and sent again at the next stop or reload;
   a resent block is never written twice.
 - Yomigana, pitch, romaji and emotions are hidden and not exported (HAI001's emotion is a self-report).

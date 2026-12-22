@@ -538,8 +538,13 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                     continue   # not theirs, or they spoke in it: it is not listed
                 tl, base = timeline(sdir, meta)
                 try:
-                    segs, bad = load_transcript(base, stem)["segments"], False
-                except fsio.Unreadable:
+                    p = pilot_of(request, sdir.name)
+                except HTTPException:
+                    p = None   # an assignment this server cannot serve: still listed, opening it says why
+                try:   # pilot mode has its own working file
+                    segs = ((pilot_mod.load_work(p) or {"segments": []}) if p else load_transcript(base, stem))["segments"]
+                    bad = False
+                except (fsio.Unreadable, HTTPException):
                     segs, bad = [], True   # listed, flagged: it must not look like "not started"
                 dur = max((d["frames"] / d["sample_rate"] for d in meta["devices"].values()
                            if d.get("frames") and d.get("sample_rate")), default=None)
