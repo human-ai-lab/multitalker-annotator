@@ -266,6 +266,8 @@ def test_each_annotators_pilot_work_is_their_own_and_the_second_never_sees_the_p
     two = c.get("/api/annotate/s/S1", headers=h4).json()
     assert (one["pilot"]["annotator"], one["pilot"]["role"]) == ("r1", "primary")
     assert (two["pilot"]["annotator"], two["pilot"]["role"]) == ("r2", "second")
+    row = client(rec, d, None).get("/api/annotate/sessions", headers=h3).json()[0]   # a server started without --pilot
+    assert (row["unavailable"], row["segments"]) == (True, 0)
     assert one["pilot"]["workspace"] != two["pilot"]["workspace"]   # separate timers in one browser
     turns = one["transcript"]["segments"]
     turns[0]["text"] = "primary's edit"
@@ -273,6 +275,8 @@ def test_each_annotators_pilot_work_is_their_own_and_the_second_never_sees_the_p
     assert r.status_code == 200, r.text
     assert (pilot_dir / "P1" / "work_r1.json").is_file() and (pilot_dir / "P1" / "final.json").is_file()
     assert not (pilot_dir / "P1" / "work_r2.json").exists()
+    listed = {w: c.get("/api/annotate/sessions", headers=h).json()[0]["segments"] for w, h in (("r1", h3), ("r2", h4))}
+    assert listed == {"r1": len(turns), "r2": 0}                       # each one's own work, not the other's
     again = c.get("/api/annotate/s/S1", headers=h4).json()
     assert "primary's edit" not in json.dumps(again)                  # the independent pass starts from the draft
     assert again["transcript"]["rev"] == 0
@@ -286,6 +290,7 @@ def test_the_pilot_time_log_names_the_signed_in_annotator(tmp_path):
         assert r.status_code == 200, r.text
     rows = (pilot_dir / "timelog.csv").read_text().splitlines()
     assert [r.split(",")[:3] for r in rows[1:]] == [["r1", "P1", "transcription"], ["r2", "P1", "transcription"]]
+    assert [r.split(",")[-1] for r in rows] == ["role", "primary", "independent"]   # the second annotator's role, as pilot-report names it
     # somebody with no assignment, or one who spoke in the recording, cannot log time on it
     assert c.post("/api/pilot/s/S1/timelog", headers=as_(c, "boss"), json={"task": "qa", "minutes": 1}).status_code == 404
 

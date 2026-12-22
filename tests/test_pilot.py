@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import copy
+import csv
 import json
+import os
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 from tests.conftest import FakeOverlap, make_session
 from tools import annotate, fsio, pilot as P
@@ -61,7 +65,7 @@ def opened(sdir, pil):
 
 
 def page_save(sdir, pil, segs, rev, extra=None):
-    body = {"rev": rev, "segments": segs, **(extra or {})}
+    body = {"rev": rev, "segments": segs, "marks": True, **(extra or {})}
     return P.save(pil, meta_of(sdir), body, FakeOverlap, have_of(sdir))
 
 
@@ -751,3 +755,264 @@ def test_undoing_saved_edits_one_by_one_restores_the_speech_each_time(tmp_path, 
         rev = page_save(sdir, pil, segs, rev, W)
         assert P.load_work(pil)["speech"] == history[k - 1][1], f"after undoing edit {k}"
     assert exported(pil)["speech"] and all(g["overlap"] is False for g in exported(pil)["segments"] if g["speaker_id"] == "spk2")
+
+
+# ---------------- the time log ----------------
+def block(pil, task="qa", key="", note=""):
+    return P.log_time(pil, {"task": task, "minutes": 2, "key": key, "note": note})
+
+
+def log_rows(pil):
+    with open(pil.dir / "timelog.csv", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(line for line in f if not line.startswith("#")))
+
+
+def test_time_log_rows_carry_the_role_pilot_report_reads(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    block(pil)
+    block(P.Pilot(pil.dir, "P1", "r2", True, "S1", sdir))
+    assert (pil.dir / "timelog.csv").read_text().splitlines()[0] == "annotator,session_id,task,minutes,note,role"
+    assert [(r["annotator"], r["role"]) for r in log_rows(pil)] == [("r1", "primary"), ("r2", "independent")]
+
+
+def test_a_time_log_without_roles_is_upgraded_once_and_never_guesses(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)          # work_r1.json records r1 as primary
+    (pdir / "work_r2.json").write_text(json.dumps({"second": True}))
+    (pdir / "work_r3.json").write_text("{cut off")
+    old = ("annotator,session_id,task,minutes,note\n"
+           "# a comment, kept\n"
+           'r1,P1,transcription,40,"two, speakers"\n'
+           "r2,P1,transcription,70,\n"
+           "r3,P1,qa,3,\n"
+           "r9,P9,qa,1,\n"
+           "../..,P1,qa,1,\n"
+           "r1,P1,qa,5")                                                           # hand-edited: no final newline
+    log = pil.dir / "timelog.csv"
+    log.write_text(old)
+    log.chmod(0o664)
+    block(pil, key="k1")
+    block(pil, key="k1")                                                           # a retry is still not logged twice
+    block(pil, key="k2")
+    assert [(r["annotator"], r["minutes"], r["role"]) for r in log_rows(pil)] == [
+        ("r1", "40", "primary"), ("r2", "70", ""), ("r3", "3", ""), ("r9", "1", ""), ("../..", "1", ""),
+        ("r1", "5", "primary"), ("r1", "2", "primary"), ("r1", "2", "primary")]
+    block(P.Pilot(pil.dir, "P1", "r2", True, "S1", sdir))                         # r2's rows only when r2 logs: nobody else opens their work file
+    assert [r["role"] for r in log_rows(pil) if r["annotator"] == "r2"] == ["independent"] * 2
+    assert log_rows(pil)[0]["note"] == "two, speakers" and "# a comment, kept\n" in log.read_text()
+    assert (pil.dir / "timelog.csv.bak1").read_text() == old
+    assert log.stat().st_mode & 0o777 == 0o664 and (pil.dir / "timelog.csv.bak1").stat().st_mode & 0o777 == 0o664
+
+
+def test_time_log_rows_follow_the_columns_of_the_file(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    log = pil.dir / "timelog.csv"
+    log.write_text("role,annotator,session_id,task,minutes,note\n")
+    block(pil, note="here")
+    assert log.read_text().splitlines()[1] == "primary,r1,P1,qa,2,here"
+    log.write_text("who,what\n")
+    with pytest.raises(HTTPException) as e:
+        block(pil)
+    assert e.value.status_code == 500 and log.read_text() == "who,what\n"            # not our log: left alone
+
+
+@pytest.mark.skipif(not (CORPUS / "corpus" / "pilot.py").is_file(), reason="../HAI001-dataset is not next to this repo")
+def test_the_real_pilot_report_reads_the_time_log(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CORPUS))
+    from corpus import pilot as report
+    sdir, pdir, pil, vad = build(tmp_path)
+    block(pil)
+    block(P.Pilot(pil.dir, "P1", "r2", True, "S1", sdir))
+    assert [r["role"] for r in report.read_timelog(str(pil.dir / "timelog.csv"))] == ["primary", "independent"]
+    for bad in (b"\xef\xbb\xbfannotator,session_id,task,minutes,note,role\n", b"annotator, session_id, task, minutes, note\n"):
+        upgrade(pil, bad)
+        assert [r["role"] for r in report.read_timelog(str(pil.dir / "timelog.csv"))] == ["primary"]
+
+
+def upgrade(pil, old):
+    """Write `old` (str or bytes) as the log, log one block, return the rows."""
+    (pil.dir / "timelog.csv").write_bytes(old if isinstance(old, bytes) else old.encode())
+    block(pil)
+    return log_rows(pil)
+
+
+OLD = "annotator,session_id,task,minutes,note\n"
+
+
+def test_a_final_comment_without_a_newline_does_not_swallow_the_block(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    assert [r["role"] for r in upgrade(pil, OLD + "# checked by hand")] == ["primary"]
+    assert [r["role"] for r in upgrade(pil, OLD.replace("note", "note,role") + "# checked by hand")] == ["primary"]
+
+
+def test_a_stray_quote_in_a_note_does_not_hide_the_rows_after_it(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    (pdir / "work_r1.json").write_text(json.dumps({"second": False}))
+    (pdir / "work_r2.json").write_text(json.dumps({"second": True}))
+    rows = upgrade(pil, OLD + 'r1,P1,qa,5,check 5" gap\nr2,P1,qa,6,\nr2,P1,qa,7,another " here\nr1,P1,qa,8,"two\nlines"\n')
+    assert [(r["annotator"], r["minutes"], r["role"]) for r in rows[:4]] == [
+        ("r1", "5", "primary"), ("r2", "6", ""), ("r2", "7", ""), ("r1", "8", "primary")]
+    assert rows[0]["note"] == 'check 5" gap' and rows[3]["note"] == "two\nlines"
+
+
+def test_a_log_with_extra_columns_or_a_header_from_excel_is_made_readable(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    rows = upgrade(pil, OLD.replace("note", "note,checked_by") + "r9,P1,qa,5,n,boss\n")
+    assert [(r["checked_by"], r["role"]) for r in rows] == [("boss", ""), ("", "primary")]
+    for old in (b"\xef\xbb\xbf" + OLD.replace("note", "note,role").encode() + b"r1,P1,qa,5,,primary\r\n",
+                b"annotator, session_id, task, minutes, note, role\nr1, P1, qa, 5, , primary\n"):
+        assert [(r["annotator"], r["session_id"], r["role"]) for r in upgrade(pil, old)] == [("r1", "P1", "primary")] * 2
+
+
+def test_the_upgrade_keeps_the_same_file_and_a_failed_one_keeps_the_old_log(tmp_path, monkeypatch):
+    sdir, pdir, pil, vad = build(tmp_path)
+    log = pil.dir / "timelog.csv"
+    log.write_text(OLD + "r1,P1,qa,5,\n")
+    before, inode, real = log.read_bytes(), log.stat().st_ino, os.fsync
+    monkeypatch.setattr(P.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("full")) if os.fstat(fd).st_ino == inode else real(fd))
+    with pytest.raises(HTTPException) as e:
+        block(pil, key="k")
+    assert "full" in e.value.detail and log.read_bytes() == before
+    monkeypatch.setattr(P.os, "fsync", real)
+    block(pil, key="k")                                                            # the page's retry is not taken for a duplicate
+    assert log.stat().st_ino == inode and len(log_rows(pil)) == 2                  # in place: owner and group cannot change
+
+
+@pytest.mark.skipif(P.fcntl is None, reason="no file locks here")
+def test_a_block_from_another_server_is_not_lost_in_the_upgrade(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    log = pil.dir / "timelog.csv"
+    log.write_text(OLD)
+    with open(log, "a") as other:                                                  # another server is in the middle of logging
+        P.fcntl.flock(other, P.fcntl.LOCK_EX)
+        t = threading.Thread(target=block, args=(pil,))
+        t.start()
+        t.join(0.3)
+        assert t.is_alive()
+        other.write("r2,P1,qa,9,\n")
+    t.join(5)
+    assert [r["annotator"] for r in log_rows(pil)] == ["r2", "r1"]
+
+
+def test_no_other_annotators_work_file_is_opened(tmp_path, monkeypatch):
+    sdir, pdir, pil, vad = build(tmp_path)
+    for who in ("r1", "r2"):
+        (pdir / f"work_{who}.json").write_text(json.dumps({"second": False}))
+    read, real = [], P.fsio.read_doc
+    monkeypatch.setattr(P.fsio, "read_doc", lambda path, *a: read.append(path.name) or real(path, *a))
+    upgrade(pil, OLD + "r2,P1,qa,6,\nr1,P1,qa,5,\n")
+    assert "work_r1.json" in read and "work_r2.json" not in read
+
+
+def test_an_unclosed_quote_is_refused_and_the_log_left_alone(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    for head in (OLD, OLD.replace("note", "note,role")):
+        bad = head + 'r1,P1,qa,5,"check\nr2,P1,qa,6,\n'
+        with pytest.raises(HTTPException) as e:
+            upgrade(pil, bad)
+        assert "never closed" in e.value.detail and (pil.dir / "timelog.csv").read_text() == bad
+
+
+def test_own_short_or_empty_role_rows_are_filled_in_an_upgraded_log(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    (pdir / "work_r1.json").write_text(json.dumps({"second": False}))
+    rows = upgrade(pil, OLD.replace("note", "note,role") + "r1,P1,qa,5,n\nr1,P1,qa,6,n,\nr1,P1,qa,7\nr2,P1,qa,8,n\n")
+    assert [(r["minutes"], r["role"]) for r in rows] == [("5", "primary"), ("6", "primary"), ("7", "primary"), ("8", ""), ("2", "primary")]
+
+
+def test_a_failed_append_or_key_leaves_nothing_behind(tmp_path, monkeypatch):
+    sdir, pdir, pil, vad = build(tmp_path)
+    block(pil, key="k1")
+    log, keys, real = pil.dir / "timelog.csv", pil.dir / ".timelog_keys", os.write
+    for broken in (log, keys):
+        before, inode = (log.read_bytes(), keys.read_bytes()), broken.stat().st_ino
+
+        def half(fd, data):                                                        # part of it is written, then the disk is full
+            if os.fstat(fd).st_ino != inode:
+                return real(fd, data)
+            if len(data) < 3:
+                raise OSError("full")
+            return real(fd, data[:len(data) - 2])
+        monkeypatch.setattr(P.os, "write", half)
+        with pytest.raises(HTTPException):
+            block(pil, key="k2")
+        monkeypatch.setattr(P.os, "write", real)
+        assert (log.read_bytes(), keys.read_bytes()) == before
+    block(pil, key="k2")
+    assert len(log_rows(pil)) == 2
+
+
+@pytest.mark.parametrize("left", [0, 30, None], ids=["emptied", "half written", "not started"])
+def test_an_interrupted_upgrade_is_finished_at_the_next_block(tmp_path, monkeypatch, left):
+    sdir, pdir, pil, vad = build(tmp_path)
+    log = pil.dir / "timelog.csv"
+    log.write_text(OLD + "r9,P1,qa,5,\n")
+
+    def crash(fd, data):
+        if left is not None:
+            os.ftruncate(fd, 0)
+            os.write(fd, data[:left])
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(P, "_overwrite", crash)
+        with pytest.raises(KeyboardInterrupt):
+            block(pil, key="k")
+    block(pil, key="k")
+    assert [(r["annotator"], r["minutes"], r["role"]) for r in log_rows(pil)] == [("r9", "5", ""), ("r1", "2", "primary")]
+    assert not (pil.dir / ".timelog_upgrade").exists()
+
+
+@pytest.mark.skipif(P.fcntl is None, reason="no file locks here")
+def test_the_same_block_sent_to_two_servers_is_logged_once(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    row = dict(zip(P.TIMELOG_HEADER, ("r1", "P1", "qa", "2", "", "primary")))
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(P._log_block(pil, row, "k"))) for _ in range(8)]   # without the in-process lock
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(got) == [False] * 7 + [True] and len(log_rows(pil)) == 1
+
+
+def test_a_page_from_before_the_asr_marks_does_not_erase_them(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    turns = opened(sdir, pil)["transcript"]["segments"]
+    old = [{**t, "asr": False} for t in turns]                                      # what such a page sends for every turn
+    old[0]["text"] = "corrected"
+    page_save(sdir, pil, old, 0, {"marks": None})
+    assert [bool(g.get("asr")) for g in P.load_work(pil)["segments"]] == [False, True, True]
+
+
+# ---------------- progress: what counts as started and as transcribed ----------------
+def listed(pil, sdir):
+    app = FastAPI()
+    app.include_router(annotate.make_router(lambda: sdir.parent, pil, FakeOverlap))
+    return TestClient(app).get("/api/annotate/sessions").json()[0]
+
+
+def test_the_session_list_shows_the_pilot_work_and_not_unchecked_asr_text(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    row = listed(pil, sdir)
+    assert (row["segments"], row["done"], row["unreadable"]) == (0, 0, False)            # not started
+    turns = opened(sdir, pil)["transcript"]["segments"]
+    assert all(t["asr"] for t in turns)                                                  # drafted, nobody has checked it
+    page_save(sdir, pil, turns, 0)
+    row = listed(pil, sdir)
+    assert (row["segments"], row["done"]) == (3, 0)
+    turns = opened(sdir, pil)["transcript"]["segments"]
+    assert all(t["asr"] for t in turns)                                                  # the mark survives a reload
+    turns[0]["asr"] = False
+    page_save(sdir, pil, turns, 1)
+    assert listed(pil, sdir)["done"] == 1
+    assert not any("asr" in g for g in exported(pil)["segments"])
+    pil.work.write_text("{cut off")
+    assert listed(pil, sdir)["unreadable"] is True                                       # never "not started"
+
+
+def test_empty_draft_turns_and_older_work_files_carry_no_asr_mark(tmp_path):
+    sdir, pdir, pil, vad = build(tmp_path)
+    d = json.loads((pdir / "draft.json").read_text())
+    d["segments"][0]["text"] = ""
+    (pdir / "draft.json").write_text(json.dumps(d))
+    assert sum("asr" in t for t in opened(sdir, pil)["transcript"]["segments"]) == 2
+    old = P.parse_work({"rev": 1, "segments": [{"id": "a", "device": "spk1", "start": 1, "end": 2, "text": "はい"}]})
+    assert "asr" not in old["segments"][0]

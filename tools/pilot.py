@@ -6,7 +6,8 @@
 
 Layout (what `python -m corpus pilot-report PILOT` expects):
 
-    PILOT/timelog.csv        annotator,session_id,task,minutes,note   (appended by the page's timer)
+    PILOT/timelog.csv        annotator,session_id,task,minutes,note,role   (appended by the page's timer;
+                             role: primary, or independent for a --second run)
     PILOT/P1/vad.json        IN   `corpus vad session.json -o ...`: segments + vad.flag, and the session metadata
     PILOT/P1/draft.json      IN   ASR first draft on the merged turns, made BEFORE any edit. Never written here.
     PILOT/P1/work_r1.json    the annotator's working state (one file per annotator, so r2 never sees r1's work)
@@ -33,9 +34,11 @@ vad.json, draft.json and the alignment, and refuses to resume when one has chang
 """
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -50,12 +53,21 @@ from fastapi import APIRouter, Body, HTTPException, Request
 
 from tools import fsio
 
+try:
+    import fcntl
+except ImportError:   # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 TASKS = ("segmentation_review", "transcription", "qa")
 MERGE_GAP_S = 1.0           # protocol: ASR draft on VAD turns merged across gaps up to 1 s
 OVERLAP_TOL_S = 0.05        # corpus.validate's default tolerance
 FLAG = "crosstalk_suspect"
 MAX_SEGMENTS, MAX_TEXT = 20000, 5000
-TIMELOG_HEADER = ["annotator", "session_id", "task", "minutes", "note"]
+TIMELOG_HEADER = ["annotator", "session_id", "task", "minutes", "note", "role"]
 _lock = threading.Lock()
 
 
@@ -192,9 +204,15 @@ def initial_segments(p: Pilot, meta: dict, vad: dict, draft: dict | None) -> tup
     for t in turns:
         d = dev[t["speaker_id"]]
         out.append({"id": turn_id(p, d, t["start"], t["end"]), "device": d, "start": t["start"], "end": t["end"], "text": t["text"],
-                    "flag": FLAG if t["flag"] else "", "reviewed": False})
+                    "flag": FLAG if t["flag"] else "", "reviewed": False} | asr_flag({"asr": True, "text": t["text"]}))
     out.sort(key=lambda s: (s["start"], s["device"]))
     return out, warn
+
+
+def asr_flag(g: dict) -> dict:
+    """{"asr": True} on a turn whose text is still the unchecked ASR draft, nothing otherwise. Work file only, never
+    exported: it keeps drafted text nobody has checked from being counted as transcribed."""
+    return {"asr": True} if g.get("asr") is True and str(g.get("text") or "").strip() else {}
 
 
 def parse_work(t: dict) -> dict:
@@ -204,7 +222,7 @@ def parse_work(t: dict) -> dict:
     if not isinstance(raw, list):
         raise ValueError("'segments' is not a list")
     segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
-             "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} for g in raw]
+             "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} | asr_flag(g) for g in raw]
     return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""),
             "speech": t.get("speech") if isinstance(t.get("speech"), dict) else None,
             "removed": t.get("removed") if isinstance(t.get("removed"), dict) else {},
@@ -560,7 +578,7 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             s, e, dev = round(float(r["start"]), 3), round(float(r["end"]), 3), r["device"]
             seg = {"id": re.sub(r"[^\w-]", "", str(r["id"]))[:32], "device": dev, "start": s, "end": e,
                    "text": str(r.get("text") or "")[:MAX_TEXT],
-                   "flag": FLAG if r.get("flag") == FLAG else "", "reviewed": bool(r.get("reviewed"))}
+                   "flag": FLAG if r.get("flag") == FLAG else "", "reviewed": bool(r.get("reviewed"))} | asr_flag(r)
             src = r.get("from")
             if src:   # the ids this turn was split from, nearest first (an older page sends one id)
                 src = src if isinstance(src, list) else [src]
@@ -592,6 +610,9 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             except ValueError as e:
                 raise HTTPException(409, str(e))
             prev_speech = initial_speech(meta, vad)
+        if body.get("marks") is not True:   # a page loaded before the ASR marks existed says nothing about them: keep them where the text is unchanged
+            unchecked = {g["id"]: g["text"] for g in prev_turns if g.get("asr")}
+            segs = [g | asr_flag({"asr": unchecked.get(g["id"]) == g["text"], "text": g["text"]}) for g in segs]
         # what an Undo could bring back is only meaningful within one page load: the first save of a new load starts empty
         prev_removed = work["removed"] if work is not None and writer and work["writer"] == writer else {}
         speech = reconcile_speech(prev_turns, prev_speech, segs, parents, prev_removed)
@@ -662,6 +683,173 @@ def _csv_row(*cells) -> str:
     return buf.getvalue()
 
 
+def _timelog_role(second: bool) -> str:
+    """`corpus pilot-report` calls the second annotation "independent" and refuses a row without a role."""
+    return "independent" if second else "primary"
+
+
+def _own_role(p: Pilot, sid: str) -> str:
+    """This annotator's role in session `sid`, from their own work file there; "" if there is no record. Another
+    annotator's work file is never opened: their rows get a role when they log a block themselves, or by hand."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", sid):
+        return ""
+    try:
+        second = fsio.read_doc(p.dir / sid / f"work_{p.annotator}.json")["second"]
+    except (fsio.Unreadable, KeyError, TypeError):
+        return ""
+    return _timelog_role(second) if isinstance(second, bool) else ""
+
+
+def _parse_timelog(text: str, p: Pilot) -> tuple[list[str] | None, bool, str]:
+    """(columns, needs rewriting, the text rewritten) of a time log, split into rows the way `corpus pilot-report` splits
+    it: comment lines out first, then csv. A log from before `role` gets that column, this annotator's rows without a
+    role get it, and a header the report could not read (spaces around the names) is written clean. No header yet:
+    columns is None. ValueError: not a time log, or a quote that is never closed (it would swallow what follows)."""
+    out: list[str] = []
+    end = ["#end"]   # no row of the file can be this: lines starting with # are taken out
+
+    def rows():
+        for line in io.StringIO(text, newline=""):
+            if line.startswith("#"):
+                out.append(line.rstrip("\r\n") + "\n")
+            else:
+                yield line
+        yield end[0]
+
+    columns, changed, n, raw = None, False, 0, None
+    for raw in csv.reader(rows()):
+        if raw == end:
+            break
+        cells = [c.strip() for c in raw]
+        if not any(cells):
+            out.append("\n")
+        elif columns is None:
+            if not set(TIMELOG_HEADER[:-1]) <= set(cells):
+                raise ValueError(f"its first line does not have the columns {','.join(TIMELOG_HEADER)}")
+            n, changed = len(cells), cells != raw or "role" not in cells
+            columns = cells if "role" in cells else cells + ["role"]
+            who, sid, role = (columns.index(c) for c in ("annotator", "session_id", "role"))
+            out.append(_csv_row(*columns))
+        else:
+            cells += [""] * (n - len(cells))
+            if len(columns) > n and cells[n:n + 1] not in (["primary"], ["independent"]):   # else: already typed after the last column
+                cells.insert(n, "")
+            if not cells[role] and cells[who] == p.annotator:
+                cells[role] = _own_role(p, cells[sid])
+                changed = changed or bool(cells[role])
+            out.append(_csv_row(*cells))
+    if raw != end:
+        raise ValueError('a note has an opening " that is never closed')
+    return columns, changed, "".join(out)
+
+
+def _lock_file(fd: int) -> None:
+    """Hold `fd` against the servers of other annotators on the same pilot folder, until it is closed."""
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    elif msvcrt:   # Windows locks bytes, not files: one far past the end, so that the log stays readable. Gives up after 10 s
+        os.lseek(fd, 1 << 30, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+
+
+def _read_all(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    parts = []
+    while part := os.read(fd, 1 << 20):
+        parts.append(part)
+    return b"".join(parts)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def _append(fd: int, data: bytes) -> int:
+    """Append all of `data` or nothing. Returns the size before it."""
+    size = os.fstat(fd).st_size
+    try:
+        _write_all(fd, data)
+    except OSError:
+        os.ftruncate(fd, size)
+        raise
+    return size
+
+
+def _overwrite(fd: int, data: bytes) -> None:
+    os.ftruncate(fd, 0)
+    _write_all(fd, data)
+    os.fsync(fd)
+
+
+def _finish_upgrade(fd: int, log: Path, journal: Path) -> None:
+    """Complete an upgrade that a crash interrupted. The journal holds the log before and after it, and exists only
+    while the log is being rewritten."""
+    doc = fsio.read_doc(journal)
+    if doc is None:
+        return
+    old, new, now = str(doc.get("old")).encode(), str(doc.get("new")).encode(), _read_all(fd)
+    if now != old and not now.startswith(new):
+        if not new.startswith(now):
+            raise ValueError(f"an upgrade of it was interrupted and it was changed since. Compare it with {log.name}.bak*, then delete {journal.name}")
+        _overwrite(fd, new)
+    journal.unlink()
+
+
+def _upgrade(fd: int, log: Path, journal: Path, old: bytes, new: str) -> None:
+    """Replace the contents of the log. In place, so its owner, group and permissions stay and the lock stays on the
+    same file; the old log is kept as a new timelog.csv.bakN."""
+    text = old.decode("utf-8")
+    bak = next(b for b in (log.with_name(f"{log.name}.bak{i}") for i in itertools.count(1)) if not os.path.lexists(b))
+    write_atomic(bak, text)
+    os.chmod(bak, os.fstat(fd).st_mode & 0o777)
+    write_atomic(journal, json.dumps({"old": text, "new": new}, ensure_ascii=False))
+    try:
+        _overwrite(fd, new.encode())
+        journal.unlink()
+    except OSError:                  # a full disk: put the old log back
+        _overwrite(fd, old)
+        journal.unlink(missing_ok=True)
+        raise
+    print(f"  ! {log} was upgraded (the old file is {bak.name}). A role still empty is filled in when that annotator logs a block, or by hand.")
+
+
+def _log_block(p: Pilot, row: dict, key: str) -> bool:
+    """Append `row` (by column name) to PILOT/timelog.csv, upgrading the file first if it needs it. False: the block
+    with this key is already there. Everything happens under one lock, for all servers on the folder."""
+    log, keys, journal = (p.dir / n for n in ("timelog.csv", ".timelog_keys", ".timelog_upgrade"))
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(log, flags, 0o644)
+    try:
+        _lock_file(fd)
+        if key and keys.is_file() and key in keys.read_text(encoding="utf-8").split():
+            return False
+        _finish_upgrade(fd, log, journal)
+        old = _read_all(fd)
+        text = old.decode("utf-8-sig")       # Excel's "CSV UTF-8" starts with a mark that the report cannot read
+        columns, changed, new = _parse_timelog(text, p)
+        lead = "" if not text or text.endswith(("\n", "\r")) else "\n"   # a hand-edited file may not end with one
+        if columns is None:
+            columns, lead = TIMELOG_HEADER, lead + _csv_row(*TIMELOG_HEADER)
+        elif changed or old.startswith(codecs.BOM_UTF8):
+            _upgrade(fd, log, journal, old, new)
+            lead = ""
+        size = _append(fd, (lead + _csv_row(*(row.get(c, "") for c in columns))).encode())
+        if key:
+            try:
+                kfd = os.open(keys, flags, 0o644)
+                try:
+                    _append(kfd, (key + "\n").encode())
+                finally:
+                    os.close(kfd)
+            except OSError:                  # not remembered as logged: take the row back, or the page's retry would double it
+                os.ftruncate(fd, size)
+                raise
+        return True
+    finally:
+        os.close(fd)
+
+
 def log_time(p: Pilot, body: dict) -> dict:
     """Append one timed block to PILOT/timelog.csv (the protocol's time log). `key` (the page's id of the block)
     makes a retry harmless: a block whose key is already in PILOT/.timelog_keys is not appended again."""
@@ -680,24 +868,14 @@ def log_time(p: Pilot, body: dict) -> dict:
     for f in (log, keys):
         if f.is_symlink():
             raise HTTPException(500, f"{f.name} is a symbolic link: refusing to write through it.")
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    with _lock:
-        if key and keys.is_file() and key in keys.read_text(encoding="utf-8").split():
-            return {"logged": minutes, "duplicate": True}
-        try:  # O_EXCL: of several servers writing the first row at once, exactly one writes the header
-            fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write(_csv_row(*TIMELOG_HEADER))
-        except FileExistsError:
-            pass
-        fd = os.open(log, flags, 0o644)  # one write per row, so rows of different servers do not interleave
-        with os.fdopen(fd, "a", encoding="utf-8", newline="") as f:
-            f.write(_csv_row(p.annotator, p.pid, task, f"{minutes:g}", note))
-        if key:
-            fd = os.open(keys, flags, 0o644)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(key + "\n")
-    return {"logged": minutes}
+    row = dict(zip(TIMELOG_HEADER, (p.annotator, p.pid, task, f"{minutes:g}", note, _timelog_role(p.second))))
+    try:
+        with _lock:
+            logged = _log_block(p, row, key)
+    except (OSError, ValueError, csv.Error, fsio.Unreadable) as e:   # the page keeps the block, shows this and tries again later
+        print(f"  ! Nothing was logged in {log}: {e}")
+        raise HTTPException(500, f"{log.name} cannot be used: {e}")
+    return {"logged": minutes} if logged else {"logged": minutes, "duplicate": True}
 
 
 def make_router(p: Pilot | None, validate, overlap=None, resolve=None, after_log=None, bind=None) -> APIRouter:
