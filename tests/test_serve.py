@@ -266,6 +266,8 @@ def test_each_annotators_pilot_work_is_their_own_and_the_second_never_sees_the_p
     two = c.get("/api/annotate/s/S1", headers=h4).json()
     assert (one["pilot"]["annotator"], one["pilot"]["role"]) == ("r1", "primary")
     assert (two["pilot"]["annotator"], two["pilot"]["role"]) == ("r2", "second")
+    row = client(rec, d, None).get("/api/annotate/sessions", headers=h3).json()[0]   # a server started without --pilot
+    assert (row["unavailable"], row["segments"]) == (True, 0)
     assert one["pilot"]["workspace"] != two["pilot"]["workspace"]   # separate timers in one browser
     turns = one["transcript"]["segments"]
     turns[0]["text"] = "primary's edit"

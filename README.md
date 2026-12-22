@@ -280,8 +280,9 @@ opened or saved while it runs.
 - **Timer**: pick a task, Start / Pause / **Stop & log**. A block is appended to `PILOT/timelog.csv` as
   `annotator,session_id,task,minutes,note,role`. Changing task stops and logs the running block. **Training** blocks are not logged.
   `role` is `primary`, or `independent` for a `--second` run; `corpus pilot-report` needs it. A log written before this column is
-  upgraded at the next block (the old file is kept as `timelog.csv.bak1`). A role that cannot be told from that annotator's work
-  file stays empty, and the report names the row: fill it in by hand.
+  upgraded at the next block (the old file is kept as `timelog.csv.bak1`, or the next free number). Each annotator's older rows get
+  their role from that annotator's own work file when they log a block; one that stays empty is named by the report: fill it in by hand.
+  Restart every annotator server on the folder with this version before logging: an older one does not lock the file.
   A block the server did not accept (offline, slow) is kept in the browser and sent again at the next stop or reload;
   a resent block is never written twice.
 - Yomigana, pitch, romaji and emotions are hidden and not exported (HAI001's emotion is a self-report).

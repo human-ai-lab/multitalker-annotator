@@ -250,7 +250,7 @@ async function showPicker(error) {
     a.querySelector(".muted").textContent = [when, s.duration != null ? fmt(s.duration, 0) : "", s.tracks.join(", "),
       s.timeline === "aligned" ? "aligned" : "", schedText(s.schedule), assignText(s.assignment)].filter(Boolean).join(" · ");
     const flag = a.querySelector(".flag");
-    flag.textContent = s.unreadable ? "transcript unreadable" : s.segments ? `${s.done} / ${s.segments}` : "not started";
+    flag.textContent = s.unavailable ? "not available here" : s.unreadable ? "transcript unreadable" : s.segments ? `${s.done} / ${s.segments}` : "not started";
     flag.classList.toggle("ok", !s.unreadable && s.segments > 0 && s.done === s.segments);
     return a;
   }));
@@ -1481,7 +1481,7 @@ async function save() {
   dirty = false;
   let failed = false;
   try {
-    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs, as: info.as }) });
+    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs, marks: true, as: info.as }) });
     if (r.status === 409) {
       const why = (await r.json().catch(() => ({}))).detail;   // `as`: the page was opened as someone else than the one signed in now
       conflict = dirty = true;

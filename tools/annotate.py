@@ -540,9 +540,11 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                 try:
                     p = pilot_of(request, sdir.name)
                 except HTTPException:
-                    p = None   # an assignment this server cannot serve: still listed, opening it says why
+                    p, unavailable = None, True   # an assignment this server cannot serve: still listed, opening it says why
+                else:
+                    unavailable = False
                 try:   # pilot mode has its own working file
-                    segs = ((pilot_mod.load_work(p) or {"segments": []}) if p else load_transcript(base, stem))["segments"]
+                    segs = [] if unavailable else ((pilot_mod.load_work(p) or {"segments": []}) if p else load_transcript(base, stem))["segments"]
                     bad = False
                 except (fsio.Unreadable, HTTPException):
                     segs, bad = [], True   # listed, flagged: it must not look like "not started"
@@ -552,7 +554,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                             "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
                             "tracks": list(track_files(meta, base)),
                             **({"schedule": schedule_info(meta), "assignment": _assign_row(*_mine(serve, user, sdir.name))} if serve else {}),
-                            "unreadable": bad, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip() and not g.get("asr"))})  # drafted text nobody checked is not done
+                            "unreadable": bad, "unavailable": unavailable, "segments": len(segs), "done": sum(1 for g in segs if str(g.get("text", "")).strip() and not g.get("asr"))})  # drafted text nobody checked is not done
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # a broken session folder should not hide the others
         return sorted(out, key=lambda s: -s["started_at_ms"])
@@ -652,7 +654,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
         else:
             rev = save_transcript(sdir, meta, body, stem_of(request), user.code if user else "")
         if serve:
-            rows = [g for g in body.get("segments") or [] if isinstance(g, dict)]
+            rows = pilot_mod.load_work(pilot)["segments"] if pilot else [g for g in body.get("segments") or [] if isinstance(g, dict)]
             serve.note(user, sdir.name, segments=len(rows), rev=rev,
                        done=sum(1 for g in rows if str(g.get("text") or "").strip() and not g.get("asr")))
         return {"rev": rev}
