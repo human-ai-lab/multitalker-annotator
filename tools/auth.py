@@ -11,13 +11,15 @@ Backends (one per run, chosen with --auth):
   accounts           Email + password accounts kept by tools.accounts, with an emailed reset link (tools.login). A real
                      login: it may bind a LAN address, but then only over TLS (--ssl-certfile/--ssl-keyfile, or
                      --behind-proxy when a reverse proxy terminates it).
-  (scheduler SSO is a later backend behind the same `resolve(request)` interface.)
+  scheduler          Sign-in through the scheduler (tools.login.SchedulerAuth, set up by annotate.serve_main).
 
-Also here: the check against cross-site writes (Origin must match Host; a body must be JSON, which a browser cannot
-send cross-site without a preflight that this server never approves).
+Also here: the check against cross-site writes (Origin must be this server: the Host asked for, or --public-url when a
+proxy rewrites Host; a body must be JSON, which a browser cannot send cross-site without a preflight that this server
+never approves), and `loopback_only`, which protects the modes without a login from other web pages.
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
@@ -25,11 +27,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from urllib.parse import quote, urlsplit
 
+from tools import fsio
+
+log = logging.getLogger(__name__)
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CODE_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")   # becomes a file name and a timelog value (pilot.validate_ids)
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 ROLES = ("annotator", "admin")
 SAFE = ("GET", "HEAD", "OPTIONS")
+MAX_BODY, MAX_PUBLIC_BODY = 64 * 1024 * 1024, 64 * 1024   # bytes; the second for the sign-in forms, which anybody can send
+DOWN = "The server cannot read its accounts right now. What you typed stays on the page; tell the admin."
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,7 @@ class User:
     role: str = "annotator"
     dev: bool = False
     must_change: bool = False   # signed in with a temporary password: may only change it
+    also: tuple[str, ...] = ()  # other ids the person was recorded under (conflict of interest: Serve.ids)
 
     @property
     def admin(self) -> bool:
@@ -67,6 +75,40 @@ class DevAuth:
         return self.user
 
 
+def _split(url: str):
+    try:
+        return urlsplit(url)
+    except ValueError:   # an unclosed [ and the like
+        return urlsplit("")
+
+
+def origin_of(url: str) -> str:
+    """The origin of a web address as a browser writes it: lower case, no default port, no path. "" for anything else."""
+    try:
+        u = urlsplit(str(url or "").strip())
+        port = u.port
+    except ValueError:
+        return ""
+    if u.scheme.lower() not in ("http", "https") or not u.hostname:
+        return ""
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return f"{u.scheme.lower()}://{host}" + (f":{port}" if port and port != {"http": 80, "https": 443}[u.scheme.lower()] else "")
+
+
+def public_origin(url: str) -> str:
+    """--public-url, checked: https (http only on this machine), and the bare address of a server of its own. The page
+    asks for /api/... and /static/..., so it cannot live under a path of another site."""
+    if not url:
+        return ""
+    origin = origin_of(url)
+    u = urlsplit(url.strip())
+    if not origin or not (origin.startswith("https://") or u.hostname in LOOPBACK):
+        raise SystemExit("--public-url must be https:// (sign-in tokens and reset links go through it), e.g. https://annotate.lab.example.")
+    if u.path not in ("", "/") or u.query or u.fragment or u.username:
+        raise SystemExit(f"--public-url must be only the address, without a path: {origin}. The annotator needs a host name of its own.")
+    return origin
+
+
 def parse_auth(spec: str, host: str, directory=None, state=None, public_url: str = "", secure_transport: bool = False):
     """The backend for --auth. The dev bypass refuses a non-loopback host: on a network it would be no login at all.
     Accounts may bind a network address only over TLS (`secure_transport`: --ssl-certfile or --behind-proxy)."""
@@ -85,18 +127,34 @@ def parse_auth(spec: str, host: str, directory=None, state=None, public_url: str
                              "or --behind-proxy if a reverse proxy (Caddy, nginx) provides HTTPS.")
         state = Path(state or DEFAULT_STATE)
         acc = Accounts(state / "accounts.json")
-        if not acc.users():
+        try:
+            empty = not acc.users()
+        except fsio.Unreadable as e:
+            raise SystemExit(str(e))
+        if empty:
             raise SystemExit(f"No accounts in {state / 'accounts.json'}: create one first, e.g.\n"
                              "  python -m tools.accounts add you@example.org --name You --code r1 --role admin")
         smtp = mailer.load(state)
         if smtp and not public_url:
             print("  Password reset by email is off: give --public-url (the address people use, e.g. https://annotate.lab.example).")
         return AccountsAuth(acc, smtp, public_url)
-    raise SystemExit(f"--auth {spec!r}: use dev:<id>[:admin] or accounts (the scheduler login is not set up yet).")
+    raise SystemExit(f"--auth {spec!r}: use dev:<id>[:admin], accounts or scheduler.")
 
 
-def install(app: FastAPI, auth) -> None:
+def loopback_only(app: FastAPI) -> None:
+    """For the modes without a login (the page on your own machine, --auth dev:): answer only when the browser asked for
+    this machine by a loopback name. Binding 127.0.0.1 keeps other computers out, but not a web page open in the same
+    browser whose host name was made to point at 127.0.0.1: that one sends its own name as Host."""
+    @app.middleware("http")
+    async def local(request: Request, call_next):
+        if _split("//" + request.headers.get("host", "")).hostname not in LOOPBACK:
+            return PlainTextResponse("This page is only for this machine: open it as http://127.0.0.1 or http://localhost.", status_code=403)
+        return await call_next(request)
+
+
+def install(app: FastAPI, auth, public_url: str = "") -> None:
     """Put the login and cross-site checks in front of every route except /static."""
+    ours = origin_of(public_url)
     public = tuple(getattr(auth, "public_paths", ()))
     login_url = getattr(auth, "login_url", None)
     pending = tuple(getattr(auth, "allowed_when_must_change", ()))
@@ -104,15 +162,24 @@ def install(app: FastAPI, auth) -> None:
     @app.middleware("http")
     async def gate(request: Request, call_next):
         path = request.url.path
-        if path.startswith("/static/") or path == "/favicon.ico":
+        if path.startswith("/static/") or path in ("/favicon.ico", "/healthz"):
             return await call_next(request)
         if request.method not in SAFE:   # also the login form: a page on another site must not sign you in as someone else
             origin = request.headers.get("origin")
-            if origin and urlsplit(origin).netloc != request.headers.get("host"):
+            if origin and _split(origin).netloc != request.headers.get("host") and not (ours and origin_of(origin) == ours):
                 return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
             if not origin and not request.headers.get("content-type", "").startswith("application/json"):
                 return JSONResponse({"detail": "send JSON"}, status_code=403)
-        user = auth.resolve(request)
+            if path in public and "transfer-encoding" in request.headers:   # no length, so it could go on for ever; a browser gives one
+                return JSONResponse({"detail": "send the length"}, status_code=411)
+            size = request.headers.get("content-length", "0")
+            if not size.isdigit() or int(size) > (MAX_PUBLIC_BODY if path in public else MAX_BODY):
+                return JSONResponse({"detail": "too large"}, status_code=413)
+        try:
+            user = auth.resolve(request)
+        except fsio.Unreadable as e:
+            log.error("%s", e)   # the path and the reason are for the admin, not for whoever is asking
+            return JSONResponse({"detail": DOWN}, status_code=503) if path.startswith("/api/") or request.method != "GET" else PlainTextResponse(DOWN, status_code=503)
         request.state.user = user
         if path in public:
             return await call_next(request)
@@ -128,6 +195,11 @@ def install(app: FastAPI, auth) -> None:
                 return JSONResponse({"detail": "change your password first", "must_change": True}, status_code=403)
             return RedirectResponse(f"{login_url or '/'}?next={quote(path, safe='')}")
         return await call_next(request)
+
+    @app.exception_handler(fsio.Unreadable)
+    async def unreadable(request: Request, e: fsio.Unreadable):   # from the sign-in routes; the annotator's own answer 409 themselves
+        log.error("%s", e)
+        return JSONResponse({"detail": DOWN}, status_code=503)
 
     if hasattr(auth, "install_routes"):
         auth.install_routes(app)

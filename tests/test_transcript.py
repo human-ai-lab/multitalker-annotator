@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -295,3 +296,60 @@ def test_recover_cli_handles_a_wrong_shaped_transcript(session, monkeypatch, cap
     monkeypatch.setattr("sys.argv", ["annotate", str(session), "--recover"])
     annotate.main()
     assert "Restored transcript.json from transcript.json.bak1" in capsys.readouterr().out
+
+
+# ---------------- 8. what a save may contain, and whose turn it is ----------------
+@pytest.mark.parametrize("bad", [{"start": 1, "end": float("inf")}, {"start": float("nan"), "end": 2}, {"start": "x", "end": 2}, {"start": 2, "end": 1},
+                                 {"start": -1, "end": 1}, {"start": 10 ** 400, "end": 1}, {"device": ["spk1"]}, {"device": "nobody"}])
+def test_a_segment_no_page_could_show_again_is_refused(session, bad):
+    rev = save(session, [seg("spk1", 1, 2, "good")], 0)
+    with pytest.raises(HTTPException) as e:
+        save(session, [{**seg("spk1", 1, 2, "x"), **bad}], rev)
+    assert e.value.status_code == 400 and [g["text"] for g in stored(session)["segments"]] == ["good"]
+
+
+def test_a_stored_time_that_is_not_a_number_is_unreadable_not_an_answer_no_browser_can_read(session):
+    save(session, [seg("spk1", 1, 2, "a")], 0)
+    f = session / "aligned" / "transcript.json"
+    f.write_text(f.read_text().replace('"end": 2.0', '"end": Infinity'))
+    with pytest.raises(fsio.Unreadable):
+        annotate.load_transcript(session / "aligned")
+
+
+def page_save(sdir, segs, rev, writer):
+    return annotate.save_transcript(sdir, meta_of(sdir), {"rev": rev, "writer": writer, "segments": segs})
+
+
+def test_a_refused_save_says_why_in_words_the_page_can_tell_apart(session):
+    page_save(session, [seg("spk1", 1, 2, "a")], 0, "w1")
+    with pytest.raises(HTTPException) as e:
+        page_save(session, [seg("spk1", 1, 2, "b")], 0, "w2")
+    assert e.value.status_code == 409 and e.value.detail["reason"] == "changed"
+    (session / "aligned" / "transcript.json").write_text("{")
+    with pytest.raises(HTTPException) as e:
+        page_save(session, [seg("spk1", 1, 2, "b")], 1, "w1")
+    assert e.value.status_code == 409 and "cannot be read" in e.value.detail      # not "another window": nobody else is there
+
+
+def test_the_page_that_was_open_goes_on_after_recover(session, monkeypatch):
+    rev = 0
+    for n in range(4):
+        rev = page_save(session, [seg("spk1", 1, 2, f"v{n}")], rev, "w1")
+    f = session / "aligned" / "transcript.json"
+    f.write_text("{ cut off")
+    fsio.recover(f, annotate.parse_transcript)                                    # an older revision than the page has
+    assert stored(session)["rev"] < rev
+    new = page_save(session, [seg("spk1", 1, 2, "v3 and more")], rev, "w1")       # its own earlier state: the page holds the newer work
+    assert new > rev and stored(session)["segments"][0]["text"] == "v3 and more"
+    with pytest.raises(HTTPException):
+        page_save(session, [seg("spk1", 1, 2, "x")], new + 5, "w2")               # but nobody else jumps the queue
+
+
+def test_a_big_deletion_keeps_the_state_before_it(session):
+    f = session / "aligned" / "transcript.json"
+    rows = [seg("spk1", i, i + 0.5, f"t{i}") for i in range(7)]
+    rev = page_save(session, rows, 0, "w1")
+    rev = page_save(session, rows[:5], rev, "w1")                                 # two gone: ordinary work (the first state is kept anyway)
+    os.utime(f, (f.stat().st_mtime + 2,) * 2)
+    page_save(session, [], rev, "w1")                                             # five gone at once
+    assert [len(fsio.read_version(v)["segments"]) for v in fsio.versions(f)] == [5, 7]

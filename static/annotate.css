@@ -3,6 +3,7 @@ body.an:has(#editor:not([hidden])) { height: 100vh; height: 100dvh; overflow: hi
 /* everything shrinks to fit; only in a window too short for the minimum heights below does this scroll, and the wheel can scroll it back */
 #editor { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; }
 #editor .banner { margin: 0 16px 10px; }
+#banner p { margin: 0; } #banner p + p { margin-top: 6px; } #banner a { color: inherit; font-weight: 700; } #banner button { margin-left: 6px; }
 
 /* ---- session list ---- */
 .an-sess { display: flex; align-items: center; gap: 12px; color: inherit; text-decoration: none; }
@@ -96,6 +97,9 @@ body.pilot #side, body.pilot #sideToggle, body.pilot .an-aff { display: none; }
 .an-row { display: grid; grid-template-columns: 9.5em minmax(0, 1fr) auto; gap: 4px 12px; align-items: start;
   padding: 8px 10px 8px 12px; margin-bottom: 6px; background: var(--card); border: 1px solid var(--line);
   border-left: 4px solid var(--c); border-radius: 10px; }
+/* rows far from the view are not laid out; their height is remembered once they were shown */
+.an-row { content-visibility: auto; contain-intrinsic-size: auto 190px; }
+#list.one .an-row { contain-intrinsic-size: auto 84px; }
 .an-row.sel { border-color: var(--accent); border-left-color: var(--c); box-shadow: 0 0 0 1px var(--accent); }
 .an-row.now .an-time { color: var(--rec); }
 .an-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: .85rem; padding-top: 5px; }
@@ -177,6 +181,8 @@ body.pilot .an-emo, body.pilot #draftBtn, body.pilot label[title^="Show the yomi
 .an-flag { padding: 1px 8px; font-size: .75rem; border-radius: 9px; border: 0; background: #b45309; color: #fff; cursor: pointer; }
 .an-flag.done { background: #047857; }
 .an-qa { padding: 10px 16px 0; display: flex; flex-direction: column; gap: 4px; max-height: 30vh; min-height: 70px; overflow-y: auto; }
+/* the checks take their room from the waveforms, not from the list */
+#editor.qa .an-tl { max-height: 26vh; } #editor.qa .an-qa { max-height: 24vh; }
 .an-qa p { margin: 0 0 4px; font-weight: 600; } .an-qa p.ok { color: #047857; }
 .qa-item { display: grid; grid-template-columns: 3.6em 12em minmax(0, 1fr); gap: 8px; text-align: left; padding: 4px 8px; border-radius: 7px;
   background: var(--soft); color: var(--fg); font-size: .85rem; font-weight: 400; }

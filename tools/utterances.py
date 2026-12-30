@@ -100,7 +100,7 @@ def main() -> None:
                          "(and make sure emotions were tapped during the recording).")
 
     meta = load_session(args.session)
-    # An RTTM speaker may be named by device (spk1) or by participant ID (P001).
+    # An RTTM speaker may be named by device (spk1) or by participant ID (ABC).
     to_device: dict[str, str] = {}
     for key, d in meta["devices"].items():
         to_device[key] = key

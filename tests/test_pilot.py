@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -1016,3 +1017,56 @@ def test_empty_draft_turns_and_older_work_files_carry_no_asr_mark(tmp_path):
     assert sum("asr" in t for t in opened(sdir, pil)["transcript"]["segments"]) == 2
     old = P.parse_work({"rev": 1, "segments": [{"id": "a", "device": "spk1", "start": 1, "end": 2, "text": "はい"}]})
     assert "asr" not in old["segments"][0]
+
+
+# ---------------- what a save may contain, and whose turn it is ----------------
+@pytest.mark.parametrize("bad", [{"end": float("inf")}, {"start": float("nan")}, {"device": ["spk1"]}, {"device": "nobody"}, {"end": 10 ** 400}])
+def test_a_turn_no_page_could_show_again_is_refused(tmp_path, bad):
+    sdir, pdir, pil, _ = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    with pytest.raises(HTTPException) as e:
+        page_save(sdir, pil, [{**segs[0], **bad}, *segs[1:]], 0)
+    assert e.value.status_code == 400 and not pil.work.exists() and not pil.final.exists()
+
+
+def test_another_window_and_an_unreadable_file_are_told_apart(tmp_path):
+    sdir, pdir, pil, _ = build(tmp_path)
+    segs = opened(sdir, pil)["transcript"]["segments"]
+    rev = page_save(sdir, pil, segs, 0, {"writer": "w1"})
+    with pytest.raises(HTTPException) as e:
+        page_save(sdir, pil, [{**g, "text": "from the other window"} for g in segs], 0, {"writer": "w2"})
+    assert e.value.detail["reason"] == "changed"
+    pil.work.write_text("{")
+    with pytest.raises(HTTPException) as e:
+        page_save(sdir, pil, segs, rev, {"writer": "w1"})
+    assert e.value.status_code == 409 and "cannot be read" in e.value.detail
+
+
+def test_the_page_that_was_open_goes_on_after_the_work_file_was_recovered(tmp_path):
+    sdir, pdir, pil, _ = build(tmp_path)
+    segs, rev = opened(sdir, pil)["transcript"]["segments"], 0
+    for n in range(4):
+        rev = page_save(sdir, pil, [{**g, "text": f"v{n}"} for g in segs], rev, {"writer": "w1"})
+    pil.work.write_text("{ cut off")
+    fsio.recover(pil.work, P.parse_work)
+    assert P.reexport(pil, meta_of(sdir), FakeOverlap) and {g["text"] for g in exported(pil)["segments"]} == {"v2"}      # the export follows
+    new = page_save(sdir, pil, [{**g, "text": "v3 and more"} for g in segs], rev, {"writer": "w1"})
+    assert new > rev and {g["text"] for g in exported(pil)["segments"]} == {"v3 and more"}
+
+
+def test_the_checks_never_show_somebody_elses_export(tmp_path):
+    sdir, pdir, pil, _ = build(tmp_path)
+    page_save(sdir, pil, opened(sdir, pil)["transcript"]["segments"], 0)
+    corpus = SimpleNamespace(validate_session=lambda doc: [])
+    assert P.qa(pil, corpus) == []
+    other = P.Pilot(pil.dir, "P1", "r7", False, "S1", sdir)
+    with pytest.raises(HTTPException, match="Nothing of yours"):
+        P.qa(other, corpus)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_a_draft_can_be_read_by_everyone_on_the_pilot(tmp_path):
+    from tools.asr_draft import publish_new
+    publish_new(tmp_path / "draft.json", "{}")
+    (tmp_path / "plain").write_text("")
+    assert (tmp_path / "draft.json").stat().st_mode == (tmp_path / "plain").stat().st_mode

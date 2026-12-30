@@ -32,6 +32,7 @@ import numpy as np
 import soundfile as sf
 from scipy.ndimage import median_filter
 
+from tools import fsio
 from tools.common import ROOM_MICS, load_session
 from tools.draft_rttm import AI_RE, frame_energy_db, segments as active_runs
 from tools.pilot import FLAG, device_map, merge_turns, sha1_file
@@ -91,6 +92,7 @@ def publish_new(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        os.chmod(tmp, fsio.NEW_MODE)   # mkstemp's 0600 would keep the draft from everyone else who works on the pilot folder
         try:
             os.link(tmp, path)
         except FileExistsError:
@@ -189,8 +191,7 @@ def enrollment_clip(track: np.ndarray, regions: list[tuple[float, float]], max_s
 def haas_preflight(a):
     """The checks that need no audio and no model, so a wrong flag or a missing install fails at once, not after the tracks are read."""
     if (a.language or "") != "ja":
-        sys.exit(f"--engine haas is Japanese only, but --language is {a.language!r}: use --engine whisper for other languages "
-                 "(a code-switching session needs it).")
+        sys.exit(f"--engine haas is Japanese only, but --language is {a.language!r}: use --engine whisper for other languages.")
     try:
         import haas_asr
         return haas_asr
@@ -315,8 +316,13 @@ def session_main(a) -> None:
         sys.exit(f"{a.session} has {len(files)} tracks and is not aligned: run `python -m tools.align {a.session}` first, "
                  "or the segments of different tracks would not be on one clock.")
     before = audio_snapshot(base, files)
-    drafted = annotate.draft(a.session, meta, tl, base, list(files))
+    try:
+        drafted = annotate.draft(a.session, meta, tl, base, list(files))
+    except annotate.HTTPException as e:   # a damaged table of the recorder
+        sys.exit(e.detail)
     rows = drafted["segments"]
+    if drafted.get("warning"):
+        print(f"Note: {drafted['warning']}")
     if not rows:
         sys.exit("No speech was found to draft text for.")
     wearers = [d for d in files if d not in ROOM_MICS]      # the close-talk tracks: the ones whose levels can be compared
@@ -366,7 +372,7 @@ def session_main(a) -> None:
     source = {"segments_from": drafted["source"], "timeline": tl, "recorder_session": meta.get("session_id"),
               "alignment_sha1": before[0] if tl == "aligned" else None}
     doc = {"asr": dict(asr_info, filter="v2-rate" if a.engine == "haas" else "v2"), "source": source, "segments": out_rows}
-    annotate.fsio.write_atomic(out, json.dumps(doc, ensure_ascii=False, indent=1))
+    fsio.write_atomic(out, json.dumps(doc, ensure_ascii=False, indent=1))
     print(f"{'Replaced' if replaced else 'Wrote'} {out}: {len(out_rows)} segments ({sum(not g['text'] for g in out_rows)} with no text). "
           f"Open the page and press Auto-segment: it fills in this text, marked as not checked yet.")
     if tl == "raw":
@@ -387,7 +393,7 @@ def main() -> None:
     ap.add_argument("--model-dir", type=Path, default=None, help="sherox model folder (default: <sherox>/models/parakeet-ctc-ja-int8)")
     ap.add_argument("--threads", type=int, default=4, help="sherox CPU threads")
     ap.add_argument("--model", default=None, help=f"whisper: tiny/base/small/medium/large-v3 or a CTranslate2 model path (default large-v3); haas: a Hugging Face id or .nemo path (default {HAAS_MODEL})")
-    ap.add_argument("--language", default="ja", help="'' to detect per turn (use for the code-switching session)")
+    ap.add_argument("--language", default="ja", help="'' to detect per turn")
     ap.add_argument("--beam", type=int, default=5)
     ap.add_argument("--haas-mode", default="verbatim", choices=["verbatim", "intended"],
                     help="haas writing style: verbatim keeps fillers and restarts, which the page marks with (F …); intended drops them")

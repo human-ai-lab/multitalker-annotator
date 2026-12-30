@@ -1,29 +1,56 @@
-"""Safe reading and writing of the annotator's own files (transcript.json, work_<annotator>.json).
+"""Safe reading and writing of the annotator's own files (transcript.json, work_<annotator>.json, accounts.json, ...).
 
-Three rules, because these files are hours of someone's work:
+Four rules, because these files are hours of someone's work:
 
 * A file that does not exist is *new*. A file that exists but cannot be read (cut off, not JSON, wrong shape) is
   *unreadable*: `read_doc` raises `Unreadable` for it, and nothing may save over it.
 * Every write goes to a fresh temp file, is flushed to disk and then renamed into place, so a crash never leaves a
   half-written file. Before a document is replaced, the readable old one is kept as `<name>.bak1` (newest) ..
   `<name>.bak3`.
+* Those three are only the last few seconds of typing. With `history`, an older state is also kept every HISTORY_EVERY
+  seconds of work, in `.history/<name>/<time>.json.gz`, so a mistake noticed the next day can be undone (`versions`, `restore`).
 * Recovery is explicit: `recover(path)` moves the unreadable file aside (`<name>.corrupt-<time>`, never deleted) and
   puts the newest readable backup in its place.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
+import stat
 import tempfile
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:   # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 BACKUPS = 3
+HISTORY_EVERY = 20 * 60       # seconds between two kept states of one file
+HISTORY_ALL, HISTORY_DAYS = 48, 120   # keep this many of the newest, and before them the last one of each day, for this many days
+STAMP = "%Y%m%d-%H%M%S"
+_umask = os.umask(0)          # read once, at import: changing it later would race with other threads
+os.umask(_umask)
+NEW_MODE = 0o666 & ~_umask    # what an ordinary new file gets
 
 
 class Unreadable(Exception):
-    """A file that exists but cannot be used. `str(e)` says which file, why, and the command that recovers it."""
+    """A file that exists but cannot be used. `str(e)` says which file, why, and the command that recovers it.
+    `damaged`: its content is wrong, so a backup may take its place; False when the system would not let us read it
+    (permissions, a lost network disk), where the file itself may be perfectly fine."""
+
+    def __init__(self, message: str, damaged: bool = True):
+        super().__init__(message)
+        self.damaged = damaged
 
 
 def read_doc(path: Path, hint: str = "") -> dict | None:
@@ -33,10 +60,10 @@ def read_doc(path: Path, hint: str = "") -> dict | None:
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as e:
-        raise Unreadable(describe(path, e, hint))
+        raise Unreadable(describe(path, e, hint), damaged=not isinstance(e, OSError))
     try:
         doc = json.loads(text)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise Unreadable(describe(path, e, hint))
     if not isinstance(doc, dict):
         raise Unreadable(describe(path, "it is not a JSON object", hint))
@@ -69,19 +96,30 @@ def _readable(path: Path, valid=None) -> bool:
         return False
 
 
-def write_atomic(path: Path, text: str, backup: bool = False, valid=None) -> None:
+def write_atomic(path: Path, text: str, backup: bool = False, valid=None, mode: int | None = None, history: bool | str = False) -> None:
     """Write `text` to `path` through a fresh temp file in the same folder (mkstemp: exclusive, never follows a
     planted link), flushed to disk before the rename. With `backup`, a readable old `path` (one that passes `valid`)
-    is kept as .bak1 first."""
+    is kept as .bak1 first; with `history` too, also in .history/ when the last one there is old enough ("now": in any case).
+
+    `mode`: the permissions of the new file (0o600 for anything secret). Without it a file keeps the ones it has, and a new
+    one gets the usual ones (umask): mkstemp's private 0600 would lock the rest of the lab out of a finished transcript."""
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            mode = NEW_MODE
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
         newest = path.with_name(f"{path.name}.bak1")
         same = newest.is_file() and path.is_file() and newest.read_bytes() == path.read_bytes()
         if backup and path.is_file() and not same and _readable(path, valid):   # not for a retry: it would push good backups out
+            if history:
+                keep_version(path, always=history == "now")
             for i in range(BACKUPS, 1, -1):
                 older = path.with_name(f"{path.name}.bak{i - 1}")
                 if older.is_file():
@@ -93,6 +131,18 @@ def write_atomic(path: Path, text: str, backup: bool = False, valid=None) -> Non
         raise
 
 
+def set_aside(path: Path, why: str = "corrupt") -> Path:
+    """Move `path` out of the way under a new name (never over an earlier one)."""
+    base = f"{path.name}.{why}-{datetime.now():{STAMP}}"
+    aside = path.with_name(base)
+    n = 1
+    while os.path.lexists(aside):
+        n += 1
+        aside = path.with_name(f"{base}-{n}")
+    os.replace(path, aside)
+    return aside
+
+
 def recover(path: Path, valid=None) -> str:
     """Put the newest readable backup in place of an unreadable `path`. Returns what was done (for the user)."""
     if _readable(path, valid):
@@ -100,11 +150,115 @@ def recover(path: Path, valid=None) -> str:
     good = next((b for b in backup_files(path) if _readable(b, valid)), None)
     if good is None:
         raise SystemExit(f"{path}: no readable backup to restore"
-                         + (f" (looked at {', '.join(b.name for b in backup_files(path))})." if backup_files(path) else "."))
-    aside = None
-    if path.exists():
-        aside = path.with_name(f"{path.name}.corrupt-{datetime.now():%Y%m%d-%H%M%S}")
-        os.replace(path, aside)
+                         + (f" (looked at {', '.join(b.name for b in backup_files(path))})." if backup_files(path) else ".")
+                         + (" There are older versions: see --versions." if versions(path) else ""))
+    aside = set_aside(path) if path.exists() else None
     shutil.copy2(good, path)
     return (f"Restored {path.name} from {good.name}." + (f" The unreadable file is kept as {aside.name}." if aside else "")
             + " Work saved after that backup is not in it.")
+
+
+# ---------------- history: older states of one file ----------------
+def _history_dir(path: Path) -> Path:
+    return path.parent / ".history" / path.name
+
+
+def versions(path: Path) -> list[Path]:
+    """The kept states of `path`, newest first (named by when each was the current file)."""
+    d = _history_dir(path)
+    return sorted((f for f in d.glob("*.json.gz") if f.is_file()), key=lambda f: f.name, reverse=True) if d.is_dir() else []
+
+
+def version_name(f: Path) -> str:
+    return f.name.removesuffix(".json.gz")
+
+
+def read_version(f: Path) -> dict:
+    try:
+        doc = json.loads(gzip.decompress(f.read_bytes()).decode("utf-8"))
+    except (OSError, EOFError, ValueError) as e:
+        raise Unreadable(f"{f} cannot be read ({e}).")
+    if not isinstance(doc, dict):
+        raise Unreadable(f"{f} cannot be read (it is not a JSON object).")
+    return doc
+
+
+def keep_version(path: Path, always: bool = False) -> None:
+    """Keep the current state of `path` in .history/, at most one per HISTORY_EVERY (`always`: whatever its age). It is a
+    safety net: when it cannot be written (a full disk), the save itself goes on."""
+    try:
+        now, have = time.time(), versions(path)
+        last = next((t for t in (f.stat().st_mtime for f in have) if t <= now + 60), 0.0)   # not one from while the clock was wrong
+        if not always and now - last < HISTORY_EVERY:
+            return
+        d, st = _history_dir(path), path.stat()
+        d.mkdir(parents=True, exist_ok=True)
+        out = d / f"{datetime.fromtimestamp(st.st_mtime):{STAMP}}.json.gz"
+        if out.exists():
+            return
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_bytes(gzip.compress(path.read_bytes(), 6))
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        os.replace(tmp, out)
+        _thin(versions(path), now)
+    except OSError:
+        pass
+
+
+def _thin(files: list[Path], now: float) -> None:
+    """Newest first: keep HISTORY_ALL of them, then the last one of each day for HISTORY_DAYS."""
+    days = {f.name[:8] for f in files[:HISTORY_ALL]}
+    oldest = datetime.fromtimestamp(now - HISTORY_DAYS * 86400).strftime("%Y%m%d")
+    for f in files[HISTORY_ALL:]:
+        day = f.name[:8]
+        if day in days or day < oldest:
+            f.unlink(missing_ok=True)
+        days.add(day)
+
+
+def restore(path: Path, version: str, valid=None) -> str:
+    """Put a kept state back as `path` (what is there now goes to .history/ first, or aside if it cannot be read). Its
+    revision becomes newer than the current one and belongs to no page, so a page still open on the old state is told
+    to reload instead of saving over it."""
+    f = next((v for v in versions(path) if version_name(v) == version), None)
+    if f is None:
+        raise SystemExit(f"{path.name} has no version {version!r}. See --versions.")
+    try:
+        doc = read_version(f)
+        if valid is not None:
+            valid(doc)
+    except (Unreadable, ValueError, TypeError, KeyError, AttributeError) as e:
+        raise SystemExit(f"Version {version} of {path.name} cannot be used: {e}")
+    rev = 0
+    if path.exists():
+        if _readable(path, valid):
+            rev = int((read_doc(path) or {}).get("rev") or 0)
+            keep_version(path, always=True)
+        else:
+            set_aside(path)
+    doc.update(rev=max(rev, int(doc.get("rev") or 0)) + 1, writer="", digest="")
+    write_atomic(path, json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=valid)
+    return f"Restored {path.name} as it was at {version}. The state it replaced is kept too (--versions). Pages open on it have to be reloaded."
+
+
+# ---------------- locks between processes ----------------
+def lock_fd(fd: int, wait: bool = True) -> None:
+    """Hold `fd` against other processes until it is closed. OSError when `wait` is off and somebody else holds it."""
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    elif msvcrt:   # Windows locks bytes, not files: one far past the end, so that the file stays readable. Gives up after 10 s
+        os.lseek(fd, 1 << 30, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+
+
+@contextmanager
+def locked(path: Path):
+    """Keep other processes out of a read-change-write of `path` (the server and the command line change the same files).
+    The lock is a file next to it, `.<name>.lock`, because `path` itself is replaced at every write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_name(f".{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        lock_fd(fd)
+        yield
+    finally:
+        os.close(fd)

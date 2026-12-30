@@ -16,9 +16,12 @@ function show(form) {
   say("");
 }
 async function post(url, body) {
-  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const j = await r.json().catch(() => ({}));
-  return { ok: r.ok, status: r.status, j };
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return { ok: r.ok, status: r.status, j: (await r.json().catch(() => null)) || {} };
+  } catch {
+    return { ok: false, status: 0, j: { detail: "The server cannot be reached. Try again in a moment." } };
+  }
 }
 const why = (r) => (typeof r.j.detail === "string" ? r.j.detail : "Something went wrong.");
 
@@ -58,10 +61,10 @@ $("fForgot").onsubmit = async (e) => {
 };
 
 (async () => {
-  const cfg = await (await fetch("/auth/config")).json().catch(() => ({}));
+  const get = (url) => fetch(url).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const cfg = (await get("/auth/config")) || {};
   $("forgotLink").hidden = !cfg.reset;
   $("noReset").hidden = !!cfg.reset;
   if (token) { changeForm("Choose a new password", false); return; }
-  const me = await fetch("/auth/me");   // already signed in with a temporary password: finish changing it
-  if (me.ok && (await me.json()).must_change) changeForm("Choose your own password", true);
+  if ((await get("/auth/me"))?.must_change) changeForm("Choose your own password", true);   // signed in with a temporary password: finish changing it
 })();
