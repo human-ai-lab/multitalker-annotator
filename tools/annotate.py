@@ -674,7 +674,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
             except (OSError, ValueError, KeyError, TypeError, AttributeError):   # a broken session.json: it must not hide the other recordings
                 if not serve or user.admin:   # nor vanish itself. Annotators are not told: who may open it stands in that file
                     out.append({"id": sdir.name, "name": sdir.name, "broken": True, "started_at_ms": 0, "tracks": [], "segments": 0, "done": 0})
-        return sorted(out, key=lambda s: -s["started_at_ms"])
+        return sorted(out, key=lambda s: (-s["started_at_ms"], s.get("broken", False), s["id"]))   # without a time: not in the disk's own order
 
     @r.get("/api/annotate/s/{sid}")
     def info(request: Request, sid: str):

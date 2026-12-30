@@ -83,6 +83,16 @@ def test_a_session_json_that_cannot_be_used_says_so(session, page, text):
     assert [(s["id"], s.get("broken", False)) for s in listed] == [("S2", False), ("S1", True)]    # it hides no other, and does not vanish itself
 
 
+@pytest.mark.parametrize("last_first", [False, True])
+def test_the_list_does_not_depend_on_the_order_of_the_disk(session, page, monkeypatch, last_first):
+    for name, started in (("S2", 0), ("S3", 1000), ("S4", 2000), ("S0", 0)):
+        change(make_session(session.parent, name), started_at_ms=started)
+    (session.parent / "S0" / "session.json").write_text("{")
+    entries = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter(sorted(entries(self), reverse=last_first)))
+    assert [s["id"] for s in page.get("/api/annotate/sessions").json()] == ["S4", "S3", "S1", "S2", "S0"]      # newest first, no time, broken
+
+
 def test_session_json_is_read_as_utf8_whatever_the_computer_prefers(session, page, monkeypatch):
     import locale
     monkeypatch.setattr(locale, "getencoding", lambda: "cp932", raising=False)
