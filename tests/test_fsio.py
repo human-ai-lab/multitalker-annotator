@@ -83,7 +83,6 @@ def test_an_earlier_state_is_kept_every_twenty_minutes_of_work(tmp_path):
     for n in range(3, 9):                                   # more typing: only the .bak files turn over
         put(p, history=True, n=n)
     assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [1]
-    age(p, -1)                                              # (another second, another name)
     age(fsio.versions(p)[0], fsio.HISTORY_EVERY + 1)
     put(p, history=True, n=9)
     assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [8, 1]
@@ -108,9 +107,121 @@ def test_now_keeps_the_state_whatever_its_age_and_no_history_keeps_nothing(tmp_p
     put(p, n=2)
     assert fsio.versions(p) == [] and not (tmp_path / ".history").exists()
     put(p, history=True, n=3)
-    age(p, -1)
     put(p, history="now", n=4)
     assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [3, 2]
+
+
+def in_one_second(path, monkeypatch):
+    """Every state of `path` from now on is from the same second, each a little newer: fast saves, whatever the test's own speed."""
+    replace, t = os.replace, [int(time.time()) - 5]
+
+    def stamped(src, dst):
+        replace(src, dst)
+        if Path(dst) == path:
+            t[0] += 0.01
+            os.utime(path, (t[0], t[0]))
+    monkeypatch.setattr(fsio.os, "replace", stamped)
+
+
+def test_states_of_the_same_second_all_stay_and_in_order(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    in_one_second(p, monkeypatch)
+    for n in range(1, 13):
+        put(p, history="now", n=n)
+    kept = fsio.versions(p)
+    assert [fsio.read_version(v)["n"] for v in kept] == list(range(11, 0, -1))       # -10 is newer than -2, and both than the first
+    names = [fsio.version_name(v) for v in kept]
+    assert len({v[:15] for v in names}) == 1 and names[-1] == names[0][:15] and names[0].endswith("-11")
+    for v, n in zip(names, range(11, 0, -1)):                                        # each can be asked for by its name
+        fsio.restore(p, v)
+        assert json.loads(p.read_text())["n"] == n
+
+
+def test_thinning_goes_by_the_order_within_a_second_too(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    in_one_second(p, monkeypatch)
+    monkeypatch.setattr(fsio, "HISTORY_ALL", 3)
+    for n in range(1, 13):
+        put(p, history="now", n=n)
+    assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [11, 10, 9]      # the numbers go on: no name is used again
+
+
+def test_one_state_is_kept_once_however_often_the_save_after_it_fails(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    put(p, n=1)
+    replace = os.replace
+
+    def full(src, dst):
+        if Path(dst) == p:
+            raise OSError("disk full")
+        replace(src, dst)
+    monkeypatch.setattr(fsio.os, "replace", full)
+    for _ in range(3):
+        with pytest.raises(OSError, match="disk full"):
+            put(p, history="now", n=2)
+        (tmp_path / "a.json.bak1").unlink()                 # with it the retry would not come as far as the history
+    assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [1]
+
+
+def test_a_kept_state_is_never_overwritten_by_another_process(tmp_path, monkeypatch):
+    """The server saves while --restore runs: one of them lists the versions, the other keeps one, the first goes on."""
+    p = tmp_path / "a.json"
+    in_one_second(p, monkeypatch)
+    put(p, n=1)
+    put(p, history="now", n=2)
+    stale, listed = fsio.versions(p), fsio.versions
+    put(p, history="now", n=3)
+    first = [stale]
+    monkeypatch.setattr(fsio, "versions", lambda path: first.pop() if first else listed(path))
+    put(p, history="now", n=4)
+    assert [fsio.read_version(v)["n"] for v in listed(p)] == [3, 2, 1]
+    second = fsio.version_name(stale[0])
+    busy = stale[0].with_name(f"{second}-4.json.gz.tmp")                              # the other one is writing this one just now
+    busy.write_bytes(b"half")
+    put(p, history="now", n=5)
+    assert fsio.version_name(listed(p)[0]) == f"{second}-5" and busy.read_bytes() == b"half"
+    assert [fsio.read_version(v)["n"] for v in listed(p)] == [4, 3, 2, 1]
+
+
+def test_a_state_that_does_not_fit_on_the_disk_leaves_nothing_behind(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    put(p, n=1)
+    write = Path.write_bytes
+
+    def full(path, data):
+        write(path, data[:5])
+        raise OSError("disk full")
+    monkeypatch.setattr(Path, "write_bytes", full)
+    put(p, history="now", n=2)
+    assert json.loads(p.read_text()) == {"n": 2} and list((tmp_path / ".history" / "a.json").iterdir()) == []
+
+
+def test_somebody_elses_file_in_the_history_does_not_stop_a_save(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    in_one_second(p, monkeypatch)
+    put(p, n=1)
+    put(p, history="now", n=2)
+    first = fsio.versions(p)[0]
+    for name in (f"{fsio.version_name(first)}-copy", "notes"):
+        first.with_name(f"{name}.json.gz").write_bytes(first.read_bytes())
+    put(p, history="now", n=3)
+    names = [fsio.version_name(v) for v in fsio.versions(p) if v.name.startswith(fsio.version_name(first))]
+    assert json.loads(p.read_text()) == {"n": 3} and names == [f"{fsio.version_name(first)}{x}" for x in ("-2", "", "-copy")]
+
+
+def test_a_damaged_version_neither_stops_a_save_nor_hides_a_state(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    in_one_second(p, monkeypatch)
+    put(p, n=1)
+    put(p, history="now", n=2)
+    first = fsio.versions(p)[0]
+    whole = first.read_bytes()
+    for n, bad in enumerate((b"", b"not gzip", whole[:-4], whole[:10] + b"\xff" * 9), 3):      # the last one: zlib.error, not an OSError
+        fsio.versions(p)[0].write_bytes(bad)
+        with pytest.raises(fsio.Unreadable, match="cannot be read"):
+            fsio.read_version(fsio.versions(p)[0])
+        put(p, history="now", n=n)
+        assert json.loads(p.read_text()) == {"n": n} and fsio.read_version(fsio.versions(p)[0])["n"] == n - 1
 
 
 def test_a_full_history_keeps_the_newest_and_one_per_day(tmp_path):
@@ -144,7 +255,6 @@ def test_restore_is_newer_than_what_it_replaces_and_nobodys_page(tmp_path):
     put(p, rev=1, text="early", writer="w1", digest="d1")
     put(p, history="now", rev=2, text="late", writer="w1", digest="d2")
     version = fsio.version_name(fsio.versions(p)[0])
-    age(p, -2)
     assert "Restored" in fsio.restore(p, version)
     doc = json.loads(p.read_text())
     assert doc["text"] == "early" and doc["rev"] == 3 and not doc["writer"] and not doc["digest"]

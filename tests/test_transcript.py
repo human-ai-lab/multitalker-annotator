@@ -350,6 +350,5 @@ def test_a_big_deletion_keeps_the_state_before_it(session):
     rows = [seg("spk1", i, i + 0.5, f"t{i}") for i in range(7)]
     rev = page_save(session, rows, 0, "w1")
     rev = page_save(session, rows[:5], rev, "w1")                                 # two gone: ordinary work (the first state is kept anyway)
-    os.utime(f, (f.stat().st_mtime + 2,) * 2)
-    page_save(session, [], rev, "w1")                                             # five gone at once
+    page_save(session, [], rev, "w1")                                             # five gone at once, in the same second or not
     assert [len(fsio.read_version(v)["segments"]) for v in fsio.versions(f)] == [5, 7]

@@ -9,6 +9,7 @@ Four rules, because these files are hours of someone's work:
   `<name>.bak3`.
 * Those three are only the last few seconds of typing. With `history`, an older state is also kept every HISTORY_EVERY
   seconds of work, in `.history/<name>/<time>.json.gz`, so a mistake noticed the next day can be undone (`versions`, `restore`).
+  Different states of the same second all stay: `<time>-2`, `<time>-3`, ...
 * Recovery is explicit: `recover(path)` moves the unreadable file aside (`<name>.corrupt-<time>`, never deleted) and
   puts the newest readable backup in its place.
 """
@@ -21,6 +22,7 @@ import shutil
 import stat
 import tempfile
 import time
+import zlib
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +40,7 @@ BACKUPS = 3
 HISTORY_EVERY = 20 * 60       # seconds between two kept states of one file
 HISTORY_ALL, HISTORY_DAYS = 48, 120   # keep this many of the newest, and before them the last one of each day, for this many days
 STAMP = "%Y%m%d-%H%M%S"
+STAMP_LEN = len("20260131-235959")
 _umask = os.umask(0)          # read once, at import: changing it later would race with other threads
 os.umask(_umask)
 NEW_MODE = 0o666 & ~_umask    # what an ordinary new file gets
@@ -166,21 +169,43 @@ def _history_dir(path: Path) -> Path:
 def versions(path: Path) -> list[Path]:
     """The kept states of `path`, newest first (named by when each was the current file)."""
     d = _history_dir(path)
-    return sorted((f for f in d.glob("*.json.gz") if f.is_file()), key=lambda f: f.name, reverse=True) if d.is_dir() else []
+    return sorted((f for f in d.glob("*.json.gz") if f.is_file()), key=_when, reverse=True) if d.is_dir() else []
 
 
 def version_name(f: Path) -> str:
     return f.name.removesuffix(".json.gz")
 
 
+def _when(f: Path) -> tuple[str, int, str]:
+    """What the versions are sorted by: the second, then the number of the state within it (`<time>` is 1, `<time>-2` is 2, ...;
+    as text, -10 would come before -2, and -2.json.gz before .json.gz). A name that is not ours is 0."""
+    name = version_name(f)
+    second, n = name[:STAMP_LEN], name[STAMP_LEN + 1:] or "1"
+    return second, int(n) if n.isdecimal() else 0, name
+
+
+def _unpack(f: Path) -> bytes:
+    try:
+        return gzip.decompress(f.read_bytes())
+    except (EOFError, zlib.error) as e:      # cut off, or damaged inside: neither is an OSError
+        raise OSError(str(e)) from e
+
+
 def read_version(f: Path) -> dict:
     try:
-        doc = json.loads(gzip.decompress(f.read_bytes()).decode("utf-8"))
-    except (OSError, EOFError, ValueError) as e:
+        doc = json.loads(_unpack(f).decode("utf-8"))
+    except (OSError, ValueError) as e:
         raise Unreadable(f"{f} cannot be read ({e}).")
     if not isinstance(doc, dict):
         raise Unreadable(f"{f} cannot be read (it is not a JSON object).")
     return doc
+
+
+def _holds(f: Path, data: bytes) -> bool:
+    try:
+        return _unpack(f) == data
+    except OSError:
+        return False
 
 
 def keep_version(path: Path, always: bool = False) -> None:
@@ -191,15 +216,31 @@ def keep_version(path: Path, always: bool = False) -> None:
         last = next((t for t in (f.stat().st_mtime for f in have) if t <= now + 60), 0.0)   # not one from while the clock was wrong
         if not always and now - last < HISTORY_EVERY:
             return
-        d, st = _history_dir(path), path.stat()
-        d.mkdir(parents=True, exist_ok=True)
-        out = d / f"{datetime.fromtimestamp(st.st_mtime):{STAMP}}.json.gz"
-        if out.exists():
+        d, st, data = _history_dir(path), path.stat(), path.read_bytes()
+        second = f"{datetime.fromtimestamp(st.st_mtime):{STAMP}}"
+        same = next((f for f in have if _when(f)[0] == second), None)     # the last state kept of that second
+        if same and _holds(same, data):      # this very state, kept when the save after it failed
             return
-        tmp = out.with_name(out.name + ".tmp")
-        tmp.write_bytes(gzip.compress(path.read_bytes(), 6))
-        os.chmod(tmp, stat.S_IMODE(st.st_mode))
-        os.replace(tmp, out)
+        n = _when(same)[1] + 1 if same else 1
+        d.mkdir(parents=True, exist_ok=True)
+        while True:      # --restore may run next to the server, so `have` can be out of date: a name belongs to whoever creates its temp file
+            out = d / (second + (f"-{n}" if n > 1 else "") + ".json.gz")
+            tmp = out.with_name(out.name + ".tmp")
+            n += 1
+            try:
+                tmp.touch(exist_ok=False)
+            except FileExistsError:
+                continue
+            if not out.exists():
+                break
+            tmp.unlink()
+        try:
+            tmp.write_bytes(gzip.compress(data, 6))
+            os.chmod(tmp, stat.S_IMODE(st.st_mode))
+            os.replace(tmp, out)
+        except OSError:
+            tmp.unlink(missing_ok=True)      # it would hold the name, and the space the save itself needs
+            raise
         _thin(versions(path), now)
     except OSError:
         pass
