@@ -1,0 +1,49 @@
+name: Tests
+
+on:
+  push:                  # every branch, so it is known to work before it becomes a pull request
+  pull_request:          # for forks only (see `if` below): the others were tested when they were pushed
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    defaults:
+      run:
+        working-directory: multitalker-annotator
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: multitalker-annotator
+          persist-credentials: false
+      # Next to this repo, where tests/test_recorder_compat.py looks for it: the copied files must not drift from the recorder's.
+      # The few tests that need HAI001-dataset are skipped here; run pytest where that is checked out too.
+      - uses: actions/checkout@v6
+        with:
+          repository: human-ai-lab/multitalker-recorder
+          path: multitalker-recorder
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: python -m pip install -r requirements-dev.txt -c constraints.txt
+      - run: npm install --no-save --no-audit --no-fund playwright@1.63.0 && npx playwright install --with-deps chromium
+      - run: python -m pytest -rs --durations=5
