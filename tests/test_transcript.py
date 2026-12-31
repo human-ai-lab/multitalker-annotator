@@ -345,6 +345,31 @@ def test_the_page_that_was_open_goes_on_after_recover(session, monkeypatch):
         page_save(session, [seg("spk1", 1, 2, "x")], new + 5, "w2")               # but nobody else jumps the queue
 
 
+@pytest.mark.parametrize("bad", [{"rev": float("inf")}, {"rev": 0, "segments": [{**seg("spk1", 1, 2, "a"), "start": 10**400}]}])
+def test_a_number_out_of_range_is_a_damaged_transcript_like_any_other(session, bad):
+    page_save(session, [seg("spk1", 1, 2, "good")], 0, "w1")
+    page_save(session, [seg("spk1", 1, 2, "better")], 1, "w1")
+    f = session / "aligned" / "transcript.json"
+    f.write_text(json.dumps({"segments": [], **bad}))
+    with pytest.raises(fsio.Unreadable, match="out of range"):
+        annotate.load_transcript(f.parent)
+    assert "Restored" in fsio.recover(f, annotate.parse_transcript) and stored(session)["segments"][0]["text"] == "good"
+
+
+def test_a_big_deletion_right_after_recover_keeps_the_state_before_it(session):
+    f = session / "aligned" / "transcript.json"
+    rows = [seg("spk1", i, i + 0.5, f"t{i}") for i in range(7)]
+    rev = page_save(session, rows[:1], 0, "w1")
+    for _ in range(2):
+        rev = page_save(session, rows, rev, "w1")
+    f.write_text("{ cut off")
+    fsio.recover(f, annotate.parse_transcript)
+    rev = page_save(session, [], rev, "w1")
+    for n in range(4):                                                            # the .bak files turn over
+        rev = page_save(session, [seg("spk1", 1, 2, f"typing {n}")], rev, "w1")
+    assert [len(fsio.read_version(v)["segments"]) for v in fsio.versions(f)] == [7, 1]
+
+
 def test_a_big_deletion_keeps_the_state_before_it(session):
     f = session / "aligned" / "transcript.json"
     rows = [seg("spk1", i, i + 0.5, f"t{i}") for i in range(7)]

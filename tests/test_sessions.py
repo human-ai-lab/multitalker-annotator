@@ -3,6 +3,8 @@ half-copied file, an AI device, quotes in a marker's label) must not keep the pa
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -91,6 +93,56 @@ def test_the_list_does_not_depend_on_the_order_of_the_disk(session, page, monkey
     entries = Path.iterdir
     monkeypatch.setattr(Path, "iterdir", lambda self: iter(sorted(entries(self), reverse=last_first)))
     assert [s["id"] for s in page.get("/api/annotate/sessions").json()] == ["S4", "S3", "S1", "S2", "S0"]      # newest first, no time, broken
+
+
+@pytest.mark.parametrize("started", ["2026-12-30T10:00:00", [1], {"ms": 1}, float("nan"), float("inf"), 10**400, -5, None])
+def test_a_start_time_that_is_none_does_not_take_the_list_down(session, page, started):
+    change(session, started_at_ms=started)
+    change(make_session(session.parent, "S2"), started_at_ms=1000)
+    r = page.get("/api/annotate/sessions")
+    assert r.status_code == 200 and [(s["id"], s["started_at_ms"]) for s in r.json()] == [("S2", 1000), ("S1", 0)]
+
+
+NAN, INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize("kw", [{"name": NAN}, {"name": "half an emoji \ud83d"}, {"devices": {"spk1": {"frames": NAN, "sample_rate": SR}}},
+                                {"devices": {"spk1": {"frames": INF, "sample_rate": SR}}}, {"devices": {"spk1": {"frames": 10**400, "sample_rate": SR}}},
+                                {"devices": {"spk1": {"frames": 1, "sample_rate": 5e-324}}}], ids=lambda kw: ascii(kw)[:60])
+def test_a_recording_that_cannot_be_sent_hides_no_other(session, page, kw):
+    (session / "session.json").write_text(json.dumps({**meta_of(session), **kw}))
+    make_session(session.parent, "S2")
+    r = page.get("/api/annotate/sessions")
+    assert r.status_code == 200 and [(s["id"], s.get("broken", False)) for s in r.json()] == [("S2", False), ("S1", True)]
+
+
+def test_a_session_json_nested_without_end_hides_no_other(session, page):
+    (session / "session.json").write_text('{"name": ' + "[" * 200000 + "]" * 200000 + "}")
+    make_session(session.parent, "S2")
+    r = page.get("/api/annotate/sessions")
+    assert r.status_code == 200 and [(s["id"], s.get("broken", False)) for s in r.json()] == [("S2", False), ("S1", True)]
+
+
+def test_a_folder_the_server_may_not_enter_hides_no_recording(session, page, monkeypatch, caplog):
+    (session.parent / "lost+found").mkdir()
+    look = Path.stat
+
+    def stat(self, **kw):
+        if "lost+found" in self.parts[:-1]:
+            raise PermissionError(13, "Permission denied")
+        return look(self, **kw)
+    monkeypatch.setattr(Path, "stat", stat)
+    for _ in range(3):
+        r = page.get("/api/annotate/sessions")
+        assert r.status_code == 200 and [s["id"] for s in r.json()] == ["S1"]
+    assert [m for m in caplog.messages if "lost+found" in m and "Permission denied" in m] == caplog.messages[:1]     # said, but once
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems refuse such a name")
+def test_a_folder_name_that_is_not_utf8_hides_no_recording(session, page):
+    make_session(session.parent, "S2").rename(os.fsdecode(os.fsencode(session.parent) + "/会話".encode("cp932")))     # from a zip packed on Windows
+    r = page.get("/api/annotate/sessions")
+    assert r.status_code == 200 and [s["id"] for s in r.json()] == ["S1"]
 
 
 def test_session_json_is_read_as_utf8_whatever_the_computer_prefers(session, page, monkeypatch):

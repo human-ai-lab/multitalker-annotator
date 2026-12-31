@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import locale
+from functools import wraps
 from pathlib import Path
 
 # The recorder checkout next to this repo has gone by both names; the first one that exists wins.
@@ -27,7 +28,22 @@ def read_text(path: Path) -> str:
 
 def load_session(session_dir: Path) -> dict:
     """session.json (names and marker labels may be Japanese)."""
-    return json.loads(read_text(session_dir / "session.json"))
+    try:
+        return json.loads(read_text(session_dir / "session.json"))
+    except RecursionError as e:
+        raise ValueError(f"nested too deeply ({e})") from e
+
+
+def in_range(parse):
+    """For the functions that check a document's shape: a number out of range (Infinity, 400 digits) is a damaged document like any
+    other, so a ValueError, and not the OverflowError that nobody who opens files expects."""
+    @wraps(parse)
+    def checked(doc):
+        try:
+            return parse(doc)
+        except OverflowError as e:
+            raise ValueError(f"a number is out of range ({e})") from e
+    return checked
 
 
 # ---------------- segments and saves: the rules default mode and the pilot share ----------------

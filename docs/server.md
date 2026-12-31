@@ -173,7 +173,7 @@ another tab.
 | "Nothing could be saved for a while" | The server or the network is away. Leave the page open; it goes on trying. Look at `systemctl status annotator` and the disk (`df -h`) |
 | "The server cannot read its accounts" | `accounts.json` is damaged: `tools.accounts --state /srv/annotator/state recover` |
 | "… exists but cannot be read" on opening a recording | The transcript file is damaged, for example after a power cut. Nothing is saved over it. `tools.annotate --recover`, below |
-| A recording is missing from somebody's list | It is not assigned to them, or they spoke in it: see the report |
+| A recording is missing from somebody's list | It is not assigned to them, or they spoke in it: see the report. If admins do not see it either, the server may not enter its folder: `journalctl -u annotator` says so |
 | A speaker has no waveform, "… cannot be read" | The WAV is damaged or was copied half way: copy it again. The segments of that speaker are kept meanwhile |
 
 **Getting earlier work back.** Besides the last three saves, the server keeps a state about every 20 minutes of work and one before a big

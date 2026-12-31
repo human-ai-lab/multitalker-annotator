@@ -168,6 +168,13 @@ class FileDirectory(Directory):
             self._lock.release()
 
 
+def _is_file(f: Path) -> bool:
+    try:
+        return f.is_file()
+    except OSError:      # in a folder we may not enter (Python 3.14 says False itself)
+        return False
+
+
 class Serve:
     def __init__(self, auth, directory: Directory, pilot_dir: Path | None = None, progress=None):
         self.auth, self.dir, self.pilot_dir, self.progress = auth, directory, pilot_dir, progress
@@ -291,19 +298,22 @@ class Serve:
             try:
                 meta = load_session(sdir)
                 refused = bool(u) and spoke_in(meta, self.ids(u))
+            except (FileNotFoundError, NotADirectoryError):
+                out.append(f"{what}: there is no recording folder of this name.")
+                continue
             except (OSError, ValueError, AttributeError, TypeError) as e:
-                out.append(f"{what}: " + (f"its session.json cannot be read ({e})." if (sdir / "session.json").exists() else "there is no recording folder of this name."))
+                out.append(f"{what}: its session.json cannot be read ({e}).")
                 continue
             if refused:
                 out.append(f"{what}: this person spoke in the recording, so they cannot open it. Give it to somebody else.")
             if u and u.id != u.code:   # they worked before they were given a code: that work is not on their page any more
                 out += [f"{what}: {f.relative_to(rec)} was written before this person had the code {u.code}. To get it back, rename it to "
-                        f"transcript_{u.code}.json." for f in (d / f"transcript_{u.id}.json" for d in (sdir, sdir / "aligned")) if f.is_file()]
+                        f"transcript_{u.code}.json." for f in (d / f"transcript_{u.id}.json" for d in (sdir, sdir / "aligned")) if _is_file(f)]
             if a.get("pilot_id"):
                 if self.pilot_dir is None:
                     out.append(f"{what}: it is for the pilot, but the server runs without --pilot.")
                 elif not CODE_RE.fullmatch(str(a["pilot_id"])):
                     out.append(f"{what}: {a['pilot_id']!r} is not a valid pilot id.")
-                elif not (self.pilot_dir / str(a["pilot_id"]) / "vad.json").is_file():
+                elif not _is_file(self.pilot_dir / str(a["pilot_id"]) / "vad.json"):
                     out.append(f"{what}: {self.pilot_dir / str(a['pilot_id']) / 'vad.json'} is missing.")
         return out

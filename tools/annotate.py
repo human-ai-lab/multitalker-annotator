@@ -49,6 +49,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -75,7 +76,7 @@ from tools import reading
 from tools.progress import Progress
 from tools.schedule_meta import schedule_info
 from tools.serve import Directory, Serve
-from tools.common import CHANGED, CHIRP_DUR, ROOM_MICS, follows, history_mode, is_done, load_session, read_text, recorder_repo
+from tools.common import CHANGED, CHIRP_DUR, ROOM_MICS, follows, history_mode, in_range, is_done, load_session, read_text, recorder_repo
 from tools.draft_rttm import AI_RE, frame_energy_db, segments
 from tools.utterances import UNLABELED, read_rttm
 
@@ -459,6 +460,7 @@ def recover_hint(stem: str) -> str:
     return RECOVER_HINT + (f" --annotator {stem.removeprefix('transcript_')}" if stem != "transcript" else "")
 
 
+@in_range
 def parse_transcript(t: dict) -> dict:
     """The {rev, digest, writer, segments} in a transcript.json document; ValueError/TypeError if its shape is wrong.
     The one rule for 'can this file be opened', shared by the loader, the backups and --recover."""
@@ -532,6 +534,30 @@ def _table(segs: list[dict]) -> str:
         lines.append(f"{g['speaker']}\t{g['device']}\t{g['start']:.3f}\t{g['end']:.3f}\t"
                      f"{g['end'] - g['start']:.3f}\t{g['emotion']}\t{scripts}\t{affect}")
     return "\n".join(lines) + "\n"
+
+
+@lru_cache(maxsize=256)
+def _not_listed(name: str, why: str) -> None:
+    log.warning("The folder %r is not listed: %s", name, why)     # once, not at every look at the list
+
+
+def is_recording(sdir: Path) -> bool:
+    """Is this a recorder's session folder, under a name that can be sent and asked for? One that cannot be entered (lost+found on a disk
+    of its own, somebody's private folder) or has no UTF-8 name (unpacked from a Japanese Windows zip) is left out: the others stay."""
+    try:
+        sdir.name.encode()
+        return stat.S_ISREG((sdir / "session.json").stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError) as e:
+        _not_listed(sdir.name, str(e))
+        return False
+
+
+def started_ms(meta: dict) -> float:
+    """When the recording began, for the list; 0 for anything that is no such time (the list is sorted by it)."""
+    t = meta.get("started_at_ms")
+    return t if isinstance(t, (int, float)) and 0 < t < 1e15 else 0
 
 
 def save_transcript(sdir: Path, meta: dict, body: dict, stem: str = "transcript", annotator: str = "") -> int:
@@ -646,7 +672,7 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
         root = rec_dir()
         user, stem = me(request), stem_of(request)
         for sdir in root.iterdir() if root.is_dir() else []:
-            if sdir.name.startswith(".") or not (sdir / "session.json").is_file() or (pilot and sdir.name != pilot.session):
+            if sdir.name.startswith(".") or (pilot and sdir.name != pilot.session) or not is_recording(sdir):
                 continue
             try:
                 meta = load_session(sdir)
@@ -666,12 +692,14 @@ def make_router(rec_dir: Callable[[], Path], pilot=None, overlap=None, serve: Se
                     segs, bad = [], True   # listed, flagged: it must not look like "not started"
                 dur = max((d["frames"] / d["sample_rate"] for d in meta["devices"].values()
                            if d.get("frames") and d.get("sample_rate")), default=None)
-                out.append({"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
-                            "started_at_ms": meta.get("started_at_ms") or 0, "duration": dur,
-                            "tracks": list(track_files(meta, base)),
-                            **({"schedule": schedule_info(meta), "assignment": _assign_row(*_mine(serve, user, sdir.name))} if serve else {}),
-                            "unreadable": bad, "unavailable": unavailable, "segments": len(segs), "done": sum(map(is_done, segs))})
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):   # a broken session.json: it must not hide the other recordings
+                row = {"id": sdir.name, "name": meta.get("name") or sdir.name, "timeline": tl,
+                       "started_at_ms": started_ms(meta), "duration": dur,
+                       "tracks": list(track_files(meta, base)),
+                       **({"schedule": schedule_info(meta), "assignment": _assign_row(*_mine(serve, user, sdir.name))} if serve else {}),
+                       "unreadable": bad, "unavailable": unavailable, "segments": len(segs), "done": sum(map(is_done, segs))}
+                json.dumps(row, allow_nan=False, ensure_ascii=False).encode()   # can it be sent? NaN, half an emoji: here it costs this row, later the list
+                out.append(row)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):   # a broken session.json: it must not hide the other recordings
                 if not serve or user.admin:   # nor vanish itself. Annotators are not told: who may open it stands in that file
                     out.append({"id": sdir.name, "name": sdir.name, "broken": True, "started_at_ms": 0, "tracks": [], "segments": 0, "done": 0})
         return sorted(out, key=lambda s: (-s["started_at_ms"], s.get("broken", False), s["id"]))   # without a time: not in the disk's own order

@@ -53,7 +53,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, Request
 
 from tools import fsio
-from tools.common import CHANGED, follows, history_mode
+from tools.common import CHANGED, follows, history_mode, in_range
 from tools.fsio import fcntl
 
 TASKS = ("segmentation_review", "transcription", "qa")
@@ -209,6 +209,7 @@ def asr_flag(g: dict) -> dict:
     return {"asr": True} if g.get("asr") is True and str(g.get("text") or "").strip() else {}
 
 
+@in_range
 def parse_work(t: dict) -> dict:
     """The working state in a work_<annotator>.json document; a ValueError (or KeyError/TypeError/AttributeError) if its
     shape is wrong. The one rule for 'can this file be opened', shared by the loader, the backups and --recover."""

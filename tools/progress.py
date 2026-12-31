@@ -13,24 +13,28 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from pathlib import Path
 
 from tools import fsio
+from tools.common import in_range
 
 log = logging.getLogger(__name__)
 STATUSES = ("assigned", "in_progress", "done")
 RETRY_EVERY = 60
 
 
+@in_range
 def parse_progress(doc: dict) -> dict:
     """progress.json: assignment id -> its state. ValueError or TypeError if its shape is wrong."""
     for p in doc.values():
         if not isinstance(p, dict) or p.get("status") not in STATUSES:
             raise ValueError("an entry is not an assignment's progress")
         for k in ("segments", "done", "minutes", "rev", "sent", "updated"):
-            float(p.get(k) or 0)
+            if not math.isfinite(p.get(k) or 0):      # TypeError for a text
+                raise ValueError(f"{k!r} is not a usable number")
     return doc
 
 

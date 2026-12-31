@@ -479,7 +479,44 @@ def test_work_saved_before_somebody_had_a_code_is_pointed_out(rec):
     assert ["rename it to transcript_r1.json" in w for w in serve.warnings(rec)] == [True]
 
 
+@pytest.mark.parametrize("closed", ["S2", "S2/aligned"])
+def test_a_folder_the_server_may_not_enter_stops_neither_the_start_nor_the_report(rec, monkeypatch, closed):
+    """Before Python 3.14 even Path.exists() raises there."""
+    shut = (rec / closed).parts
+
+    def guard(name):
+        real = getattr(Path, name)
+
+        def ask(self, *a, **kw):
+            if self.parts[:len(shut)] == shut and len(self.parts) > len(shut):
+                raise PermissionError(13, "Permission denied")
+            return real(self, *a, **kw)
+        monkeypatch.setattr(Path, name, ask)
+    c = client(rec, {"users": {"u3": {"code": "r1"}}, "assignments": [{"id": "a", "session": "S2", "user": "u3"}, {"id": "b", "session": "S9", "user": "u3"}]})
+    for name in ("stat", "exists", "is_file", "open", "read_text", "read_bytes"):
+        guard(name)
+    r = c.get("/api/annotate/report", headers=as_(c, "boss"))
+    assert r.status_code == 200
+    w = {x.split()[1]: x for x in r.json()["warnings"]}
+    assert "no recording folder" in w["b"] and ("Permission denied" in w["a"] if closed == "S2" else "a" not in w)
+
+
 # ---------------- the work is safe when the bookkeeping is not ----------------
+@pytest.mark.parametrize("bad", [{"minutes": float("nan")}, {"sent": "yesterday"}, {"segments": 10**400}, {"updated": "1"}], ids=str)
+def test_progress_with_an_impossible_number_comes_back_from_its_backup(rec, tmp_path, bad):
+    progress = Progress(tmp_path / "state")
+    for done in (1, 2):
+        progress.record({"id": "a", "user": "u3"}, segments=5, done=done)
+    doc = json.loads(progress.path.read_text())
+    doc["a"].update(bad)
+    progress.path.write_text(json.dumps(doc))
+    serve = Serve(HeaderAuth(USERS), Directory({"assignments": [{"id": "a", "session": "S2", "user": "u3"}]}), None, progress)
+    c = TestClient(annotate.make_serve_app(rec, serve, FakeOverlap))
+    assert [s["id"] for s in c.get("/api/annotate/sessions", headers=as_(c, "u3")).json()] == ["S2"]
+    r = c.get("/api/annotate/report", headers=as_(c, "boss"))
+    assert r.status_code == 200 and [(x["segments"], x["done"]) for x in r.json()["rows"]] == [(5, 1)]
+
+
 def test_a_save_succeeds_when_its_progress_cannot_be_recorded(rec, tmp_path, monkeypatch):
     serve = Serve(HeaderAuth(USERS), Directory({"assignments": [{"id": "a1", "session": "S2", "user": "u3"}]}), None, Progress(tmp_path / "state"))
     c = TestClient(annotate.make_serve_app(rec, serve, FakeOverlap))
