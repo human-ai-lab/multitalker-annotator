@@ -23,7 +23,7 @@ import stat
 import tempfile
 import time
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -118,19 +118,31 @@ def write_atomic(path: Path, text: str, backup: bool = False, valid=None, mode: 
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
-        newest = path.with_name(f"{path.name}.bak1")
-        same = newest.is_file() and path.is_file() and newest.read_bytes() == path.read_bytes()
-        if backup and path.is_file() and not same and _readable(path, valid):   # not for a retry: it would push good backups out
+        if backup and path.is_file() and _readable(path, valid):
             if history:
                 keep_version(path, always=history == "now")
-            for i in range(BACKUPS, 1, -1):
-                older = path.with_name(f"{path.name}.bak{i - 1}")
-                if older.is_file():
-                    os.replace(older, path.with_name(f"{path.name}.bak{i}"))
-            shutil.copy2(path, path.with_name(f"{path.name}.bak1"))
+            newest = path.with_name(f"{path.name}.bak1")
+            if not (newest.is_file() and newest.read_bytes() == path.read_bytes()):   # a retry, or just recovered: it would push good backups out
+                _keep_backup(path)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _keep_backup(path: Path) -> None:
+    """`path` becomes .bak1, .bak1 becomes .bak2, ... When the copy fails (a full disk) the others move back: the page tries the
+    save again and again, and each time would cost one of them. The oldest is gone then: its room is what the copy needs."""
+    bak = [path.with_name(f"{path.name}.bak{i}") for i in range(1, BACKUPS + 1)]
+    free = next((i for i, b in enumerate(bak) if not b.is_file()), BACKUPS - 1)      # none free: the oldest goes
+    for i in range(free, 0, -1):
+        os.replace(bak[i - 1], bak[i])
+    try:
+        shutil.copy2(path, bak[0])
+    except BaseException:
+        bak[0].unlink(missing_ok=True)       # cut off
+        for i in range(free):
+            os.replace(bak[i + 1], bak[i])
         raise
 
 
@@ -208,13 +220,28 @@ def _holds(f: Path, data: bytes) -> bool:
         return False
 
 
+def _last_kept(have: list[Path], now: float) -> float:
+    """When a state was last kept. The names do not say it: after a wrong clock or another time zone the first is not the latest.
+    One from the future was kept while the clock ran ahead, so before now: it is stamped again, or it would count as just kept, and
+    keep the new states out, when that time comes round."""
+    last = 0.0
+    for f in have:
+        with suppress(FileNotFoundError):    # another process has just thinned them out
+            t = f.stat().st_mtime
+            if t > now + 60:
+                t = now - HISTORY_EVERY
+                with suppress(OSError):      # not our file
+                    os.utime(f, (t, t))
+            last = max(last, t)
+    return last
+
+
 def keep_version(path: Path, always: bool = False) -> None:
     """Keep the current state of `path` in .history/, at most one per HISTORY_EVERY (`always`: whatever its age). It is a
     safety net: when it cannot be written (a full disk), the save itself goes on."""
     try:
         now, have = time.time(), versions(path)
-        last = next((t for t in (f.stat().st_mtime for f in have) if t <= now + 60), 0.0)   # not one from while the clock was wrong
-        if not always and now - last < HISTORY_EVERY:
+        if not always and now - _last_kept(have, now) < HISTORY_EVERY:
             return
         d, st, data = _history_dir(path), path.stat(), path.read_bytes()
         second = f"{datetime.fromtimestamp(st.st_mtime):{STAMP}}"
@@ -237,6 +264,8 @@ def keep_version(path: Path, always: bool = False) -> None:
         try:
             tmp.write_bytes(gzip.compress(data, 6))
             os.chmod(tmp, stat.S_IMODE(st.st_mode))
+            with suppress(OSError):
+                os.utime(tmp, (now, now))    # our clock, which _last_kept compares it with: a file server has its own
             os.replace(tmp, out)
         except OSError:
             tmp.unlink(missing_ok=True)      # it would hold the name, and the space the save itself needs

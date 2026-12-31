@@ -4,12 +4,14 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +46,37 @@ def test_a_file_keeps_its_permissions_and_a_new_one_is_an_ordinary_file(tmp_path
     assert mode(p) == 0o640
     fsio.write_atomic(tmp_path / "secret.json", "{}", mode=0o600)
     assert mode(tmp_path / "secret.json") == 0o600
+
+
+# ---------------- backups ----------------
+def test_a_backup_that_does_not_fit_on_the_disk_costs_no_other(tmp_path, monkeypatch):
+    p = tmp_path / "a.json"
+    baks = lambda: [json.loads(b.read_text())["n"] for b in fsio.backup_files(p)]
+    copy = shutil.copy2
+
+    def full(src, dst):
+        Path(dst).write_text('{"n"')
+        raise OSError("disk full")
+    put(p, n=1)
+    monkeypatch.setattr(fsio.shutil, "copy2", full)
+    with pytest.raises(OSError, match="disk full"):
+        put(p, n=2)
+    assert baks() == [] and json.loads(p.read_text()) == {"n": 1}                        # the very first backup: nothing half-written stays
+    monkeypatch.setattr(fsio.shutil, "copy2", copy)
+    for n in range(2, 6):
+        put(p, n=n)
+    assert baks() == [4, 3, 2]
+    monkeypatch.setattr(fsio.shutil, "copy2", full)
+    for _ in range(5):                                                                   # the page tries again and again
+        with pytest.raises(OSError, match="disk full"):
+            put(p, n=6)
+        assert baks() == [4, 3] and json.loads(p.read_text()) == {"n": 5}                # the oldest made room
+    monkeypatch.setattr(fsio.shutil, "copy2", copy)
+    put(p, n=6)
+    assert baks() == [5, 4, 3] and not list(tmp_path.glob("*.tmp"))
+    (tmp_path / "a.json.bak1").unlink()
+    put(p, n=7)
+    assert baks() == [6, 4, 3]                                                           # a free place: none has to go
 
 
 # ---------------- unreadable: damaged, or only out of reach ----------------
@@ -99,6 +132,87 @@ def test_a_clock_that_was_wrong_for_a_while_does_not_stop_the_history(tmp_path):
     for n in (3, 4, 5):
         put(p, history=True, n=n)
     assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [1, 2]                              # one new state, and not one per save
+
+
+def test_a_clock_that_ran_ahead_does_not_fill_the_history_with_the_last_minutes(tmp_path, monkeypatch):
+    """The last state saved under a wrong clock is kept at the first save after the correction: its name is a day ahead, but it was kept now."""
+    p = tmp_path / "a.json"
+    now = [time.time() - 86400]
+    replace = os.replace
+
+    def stamped(src, dst):                                  # files get the time of the test's own clock
+        replace(src, dst)
+        os.utime(dst, (now[0], now[0]))
+    monkeypatch.setattr(fsio.os, "replace", stamped)
+    monkeypatch.setattr(fsio, "time", SimpleNamespace(time=lambda: now[0]))
+    now[0] += 86400
+    put(p, history=True, n=0)                               # a day ahead
+    now[0] -= 86400
+    start = now[0]
+    for n in range(1, 181):                                 # three hours of work, a save every minute
+        now[0] = start + n * 60
+        put(p, history=True, n=n)
+    assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [0, *range(160, 0, -20)]
+
+
+def own_clock(monkeypatch, disk=0):
+    """The time is `now[0]`, and the disk stamps the versions it writes with its own, `disk` seconds ahead."""
+    now, write = [1.8e9], Path.write_bytes
+
+    def stamped(path, data):
+        write(path, data)
+        os.utime(path, (now[0] + disk,) * 2)
+    monkeypatch.setattr(fsio, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(Path, "write_bytes", stamped)
+    return now
+
+
+def test_the_hours_a_wrong_clock_had_already_shown_are_kept_when_they_come_round(tmp_path, monkeypatch):
+    """Three hours of work with the clock nine hours ahead (Japanese time read as UTC); then it is put right, and the day goes on."""
+    p = tmp_path / "a.json"
+    now = own_clock(monkeypatch)
+    start = now[0]
+
+    def work(minutes, ahead=0):
+        for m in minutes:
+            now[0] = start + (m + ahead) * 60
+            put(p, history=True, m=m)
+            os.utime(p, (now[0], now[0]))
+    work(range(0, 180), ahead=9 * 60)
+    work(range(180, 15 * 60, 2))
+    kept = sorted(fsio.read_version(v)["m"] for v in fsio.versions(p))
+    assert max(b - a for a, b in zip(kept, kept[1:])) <= 22 and kept[-1] >= 15 * 60 - 24
+
+
+@pytest.mark.parametrize("ahead", [-1200, 0, 300, 1200])
+def test_a_file_server_with_another_clock_changes_nothing(tmp_path, monkeypatch, ahead):
+    p = tmp_path / "a.json"
+    now = own_clock(monkeypatch, disk=ahead)
+    for m in range(180):
+        now[0] += 60
+        put(p, history=True, m=m)
+        os.utime(p, (now[0] + ahead,) * 2)
+    assert [fsio.read_version(v)["m"] for v in fsio.versions(p)] == list(range(160, -1, -20))
+
+
+def test_a_version_that_vanishes_or_cannot_be_stamped_does_not_stop_the_history(tmp_path, monkeypatch):
+    """Another process has just thinned the versions out, or the file belongs to somebody else."""
+    p = tmp_path / "a.json"
+    put(p, n=1)
+    put(p, history=True, n=2)
+    v = fsio.versions(p)[0]
+    age(v, -86400)                                          # kept while the clock ran ahead
+    gone, listed = v.with_name("20260101-000000.json.gz"), fsio.versions
+    monkeypatch.setattr(fsio, "versions", lambda path: [*listed(path), gone])
+    utime = os.utime
+
+    def not_ours(path, *a, **kw):
+        if Path(path) == v:
+            raise PermissionError("not the owner")
+        utime(path, *a, **kw)
+    monkeypatch.setattr(fsio.os, "utime", not_ours)
+    put(p, history=True, n=3)
+    assert [fsio.read_version(x)["n"] for x in listed(p)] == [2, 1]
 
 
 def test_now_keeps_the_state_whatever_its_age_and_no_history_keeps_nothing(tmp_path):
@@ -209,6 +323,17 @@ def test_somebody_elses_file_in_the_history_does_not_stop_a_save(tmp_path, monke
     assert json.loads(p.read_text()) == {"n": 3} and names == [f"{fsio.version_name(first)}{x}" for x in ("-2", "", "-copy")]
 
 
+def test_the_first_save_after_a_recovery_keeps_the_state_before_it_too(tmp_path):
+    p = tmp_path / "a.json"
+    for n in range(1, 4):
+        put(p, history=True, n=n)
+    p.write_text("{ cut off")
+    fsio.recover(p)                                         # .bak1 and the file are the same now
+    put(p, history="now", n=4)
+    assert [fsio.read_version(v)["n"] for v in fsio.versions(p)] == [2, 1]
+    assert [json.loads(b.read_text())["n"] for b in fsio.backup_files(p)] == [2, 1]      # and the backups hold it once
+
+
 def test_a_damaged_version_neither_stops_a_save_nor_hides_a_state(tmp_path, monkeypatch):
     p = tmp_path / "a.json"
     in_one_second(p, monkeypatch)
@@ -239,7 +364,7 @@ def test_a_full_history_keeps_the_newest_and_one_per_day(tmp_path):
     assert len(set(left[:fsio.HISTORY_ALL])) == fsio.HISTORY_ALL
     older = left[fsio.HISTORY_ALL:]
     assert len({v[:8] for v in older}) == len(older) and all(v.endswith("-150000") for v in older)   # the last one of each day
-    assert older[-1][:8] in {f"{now - timedelta(days=fsio.HISTORY_DAYS + k):%Y%m%d}" for k in (0, 1)}  # and nothing older (1: summer time)
+    assert older[-1][:8] in {f"{now - timedelta(days=fsio.HISTORY_DAYS + k):%Y%m%d}" for k in (-1, 0, 1)}  # and nothing older (1: summer time, -1: midnight just now)
 
 
 def test_history_that_cannot_be_written_does_not_stop_a_save(tmp_path):
