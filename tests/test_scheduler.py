@@ -1,5 +1,6 @@
 """The scheduler integration, against the stub scheduler (tools.stub_scheduler): sign-in hand-off, assignments, names,
-progress reporting, the admin report. The stub follows the endpoints proposed in the comment on multitalker-recorder PR #8."""
+progress reporting, the admin report. The stub signs people in as the real scheduler does; its /api/annotator/* endpoints are
+the ones proposed in the comment on multitalker-recorder PR #8, which the real one does not have yet."""
 from __future__ import annotations
 
 import json
@@ -16,7 +17,7 @@ from tests.test_serve import scheduled, seg
 from tools import annotate, jwtlite, schedule_client as sc
 from tools.login import SchedulerAuth
 from tools.progress import Progress
-from tools.serve import Serve
+from tools.serve import Directory, Serve
 from tools.stub_scheduler import make_app
 
 PUBLIC = "https://annotate.example"
@@ -32,8 +33,8 @@ ASSIGN = [{"id": "a1", "sessionId": "r1", "userId": "u3", "role": "PRIMARY", "du
           {"id": "a3", "sessionId": "r2", "userId": "u4", "role": "PRIMARY", "status": "ASSIGNED"}]
 
 
-def stub(assignments=ASSIGN):
-    return TestClient(make_app(USERS, [dict(a) for a in assignments], TOKEN, SECRET, PUBLIC), follow_redirects=False)
+def stub(assignments=ASSIGN, api=True):
+    return TestClient(make_app(USERS, [dict(a) for a in assignments], TOKEN, SECRET, PUBLIC, api), follow_redirects=False)
 
 
 def transport(st: TestClient, token=TOKEN):
@@ -59,7 +60,7 @@ def world(tmp_path, rec, st=None, **kw):
     client = sc.Client(transport(st))
     state = tmp_path / "state"
     directory = sc.SchedulerDirectory(client, rec, state, background=False, **kw)
-    auth = SchedulerAuth(sc.Settings("http://sched.local", TOKEN, SECRET), PUBLIC)
+    auth = SchedulerAuth(sc.Settings("http://sched.local", TOKEN, SECRET), PUBLIC, directory=directory)
     progress = Progress(state, client)
     serve = Serve(auth, directory, None, progress)
     app = TestClient(annotate.make_serve_app(rec, serve), follow_redirects=False, base_url=PUBLIC)
@@ -72,7 +73,7 @@ def sign_in(app: TestClient, st: TestClient, who: str) -> None:
     q = parse_qs(urlsplit(r.headers["location"]).query)
     assert q["return"] == [PUBLIC + "/auth/callback"]
     back = st.get("/annotator/launch", params={"return": q["return"][0], "state": q["state"][0], "as": who})
-    assert back.status_code == 307
+    assert back.status_code == 303
     cb = urlsplit(back.headers["location"])
     r2 = app.get(f"/auth/callback?{cb.query}")
     assert r2.status_code == 307 and r2.headers["location"] == "/annotate", r2.text
@@ -157,15 +158,19 @@ def test_only_annotators_and_admins_may_sign_in(tmp_path, rec):
     app, st, _ = world(tmp_path, rec)
     r = app.get("/auth/login")
     q = parse_qs(urlsplit(r.headers["location"]).query)
-    back = st.get("/annotator/launch", params={"return": q["return"][0], "state": q["state"][0], "as": "pt"})
-    r2 = app.get(f"/auth/callback?{urlsplit(back.headers['location']).query}")
+    state = q["state"][0]
+    assert st.get("/annotator/launch", params={"return": q["return"][0], "state": state, "as": "pt"}).status_code == 403      # the scheduler says no
+    tok = jwtlite.sign(claims(sub="pt", nonce=state, role="PARTICIPANT"), SECRET)                                               # and if it did not, we do
+    r2 = app.get("/auth/callback", params={"token": tok, "state": state})
     assert r2.status_code == 403 and "annotator role" in r2.text
     assert app.get("/api/annotate/sessions").status_code == 401
 
 
 def test_the_stub_only_returns_to_the_annotator(tmp_path):
-    st = stub()
-    assert st.get("/annotator/launch", params={"return": "https://evil.example/auth/callback", "state": "s", "as": "u3"}).status_code == 400
+    st, state = stub(), "s" * 32
+    launch = lambda to, state: st.get("/annotator/launch", params={"return": to, "state": state, "as": "u3"}).status_code
+    assert launch(PUBLIC + "/auth/callback", state) == 303
+    assert launch("https://evil.example/auth/callback", state) == 400 and launch(PUBLIC + "/auth/callback", "short") == 400
 
 
 # ---------------- assignments and names from the scheduler ----------------
@@ -225,7 +230,8 @@ def test_no_assignments_means_no_recordings_not_every_recording(tmp_path, rec):
     assert app.get("/api/annotate/sessions").json() == []
     assert app.get("/api/annotate/s/S2").status_code == 404
     assert app.get("/api/annotate/s/S2/audio/spk1").status_code == 404
-    assert app.put("/api/annotate/s/S2/transcript", json={"rev": 0, "segments": [seg()], "as": "r2"}).status_code == 404
+    me = app.get("/auth/me").json()["code"]                                    # their id: the code comes with their first assignment
+    assert me == "u4" and app.put("/api/annotate/s/S2/transcript", json={"rev": 0, "segments": [seg()], "as": me}).status_code == 404
     boss = TestClient(annotate.make_serve_app(rec, serve), follow_redirects=False, base_url=PUBLIC)
     sign_in(boss, st, "boss")
     assert {x["id"] for x in boss.get("/api/annotate/sessions").json()} == {"S1", "S2"}     # an admin still sees everything
@@ -296,7 +302,8 @@ def test_mark_done_and_reopen(tmp_path, rec):
     app.post("/api/annotate/s/S2/done", json={"done": False, "as": "r1"})
     assert serve.progress.get("a2")["status"] == "in_progress"
     sign_in(app, st, "u4")
-    assert app.post("/api/annotate/s/S1/done", json={"done": True, "as": "r1"}).status_code == 404     # not theirs
+    assert app.post("/api/annotate/s/S1/done", json={"done": True, "as": "r2"}).status_code == 404     # not theirs
+    assert app.post("/api/annotate/s/S1/done", json={"done": True, "as": "r1"}).json()["detail"]["reason"] == "other_user"   # r1's page, still open
 
 
 def test_progress_is_kept_and_retried_while_the_scheduler_is_down(tmp_path, rec):
@@ -343,7 +350,7 @@ def test_pilot_minutes_are_counted_once_per_block(tmp_path):
     st = TestClient(make_app(users, [{"id": "a1", "sessionId": "r1", "userId": "u3", "role": "PRIMARY", "pilotId": "P1"}], TOKEN, SECRET, PUBLIC), follow_redirects=False)
     state = tmp_path / "state"
     directory = sc.SchedulerDirectory(sc.Client(transport(st)), sdir.parent, state, background=False)
-    auth = SchedulerAuth(sc.Settings("http://sched.local", TOKEN, SECRET), PUBLIC)
+    auth = SchedulerAuth(sc.Settings("http://sched.local", TOKEN, SECRET), PUBLIC, directory=directory)
     serve = Serve(auth, directory, tmp_path / "PILOT", Progress(state, None))
     app = TestClient(annotate.make_serve_app(sdir.parent, serve), follow_redirects=False, base_url=PUBLIC)
     sign_in(app, st, "u3")
@@ -397,3 +404,112 @@ def test_scheduler_json_must_be_private(tmp_path):
 
 def test_the_scheduler_client_never_follows_a_redirect():
     assert sc.NoRedirect().redirect_request() is None
+
+
+# ---------------- signing in through the scheduler, assignments from a file ----------------
+def test_the_scheduler_as_it_is_today_with_an_assignments_file(tmp_path, rec):
+    """Only the sign-in exists there so far. Its token knows the person's id and name, not their annotator code: the file does."""
+    st = stub(api=False)
+    (tmp_path / "assign.json").write_text(json.dumps({"users": {"u3": {"code": "r1", "name": "Chie from the file"}},
+                                                      "assignments": [{"id": "a1", "session": "S2", "user": "r1"}, {"id": "a2", "session": "S1", "user": "u1"}]}))
+    d = Directory.load(tmp_path / "assign.json")
+    serve = Serve(SchedulerAuth(sc.Settings("http://sched.local", "", SECRET), PUBLIC, directory=d), d, None, Progress(tmp_path / "state"))
+    app = TestClient(annotate.make_serve_app(rec, serve), follow_redirects=False, base_url=PUBLIC)
+    sign_in(app, st, "u3")
+    me = app.get("/auth/me").json()
+    assert (me["id"], me["code"], me["name"]) == ("u3", "r1", "Chie from the file")
+    assert [s["id"] for s in app.get("/api/annotate/sessions").json()] == ["S2"]
+    save(app)
+    assert (rec / "S2" / "aligned" / "transcript_r1.json").is_file() and serve.progress.get("a1")["status"] == "in_progress"
+    assert app.get("/api/annotate/s/S2").json()["as"] == "r1"
+    assert [w.split(":")[0] for w in serve.warnings(rec)] == ["Assignment a2 (S1 for u1)"]          # u1 spoke in S1
+
+
+def test_a_sign_in_leads_back_to_the_page_asked_for_and_nowhere_else(tmp_path, rec):
+    app, st, _ = world(tmp_path, rec)
+    for nxt, ends in [("/annotate?s=S2", "/annotate?s=S2"), ("/annotate/report", "/annotate/report"), ("/annotate?s=%E4%BC%9A", "/annotate?s=%E4%BC%9A"),
+                      ("https://evil.example/", "/annotate"), ("//evil.example/annotate", "/annotate"), ("/annotate\\@evil.example", "/annotate"), ("/auth/logout", "/annotate"), ("", "/annotate")]:
+        r = app.get("/auth/login", params={"next": nxt})
+        q = parse_qs(urlsplit(r.headers["location"]).query)
+        cb = urlsplit(st.get("/annotator/launch", params={"return": q["return"][0], "state": q["state"][0], "as": "u3"}).headers["location"])
+        assert app.get(f"/auth/callback?{cb.query}").headers["location"] == ends, nxt
+
+
+def test_the_token_is_for_our_origin_as_the_scheduler_writes_it(tmp_path, rec):
+    auth = SchedulerAuth(sc.Settings("http://sched.local", TOKEN, SECRET), "https://Annotate.Example:443/")
+    assert auth.verifier.verify(jwtlite.sign(claims(aud="https://annotate.example"), SECRET), "n1")["sub"] == "u3"
+
+
+# ---------------- answers that are not the scheduler's ----------------
+@pytest.mark.parametrize("answer, status", [
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>", 502),             # a captive portal, a proxy's own page
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]", 502),
+    (b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n", 503),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"ok\"", None),                 # cut off half way
+    (b"SSH-2.0-OpenSSH_9.6\r\n", None), (b"", None),
+])
+def test_whatever_answers_at_the_schedulers_address_is_no_crash(answer, status):
+    import socket
+    import threading
+    srv = socket.create_server(("127.0.0.1", 0))
+
+    def serve_one():
+        c, _ = srv.accept()
+        c.recv(65536)
+        c.sendall(answer)
+        c.close()
+    threading.Thread(target=serve_one, daemon=True).start()
+    call = sc.urllib_transport(sc.Settings(f"http://127.0.0.1:{srv.getsockname()[1]}", TOKEN, SECRET))
+    if status is None:
+        with pytest.raises(OSError):       # what Client and Progress take as "not reached: try again later"
+            call("GET", "/api/annotator/assignments")
+    else:
+        assert call("GET", "/api/annotator/assignments") == (status, {})
+    srv.close()
+
+
+def test_a_scheduler_without_the_assignments_address_says_what_to_do(tmp_path, rec):
+    d = sc.SchedulerDirectory(sc.Client(transport(stub(api=False))), rec, tmp_path / "state", background=False)
+    assert "--assignments FILE" in d.error and d.assignments == [] and d.enforced
+
+
+def test_the_api_token_is_only_needed_for_the_schedulers_assignments(tmp_path):
+    env = {"ANNOTATOR_SCHEDULE_URL": "https://sched.example", "ANNOTATOR_AUTH_SECRET": SECRET}
+    assert sc.load_settings(tmp_path, env, need_token=False).secret == SECRET
+    with pytest.raises(SystemExit, match="API token"):
+        sc.load_settings(tmp_path, env)
+    with pytest.raises(SystemExit, match="different"):
+        sc.load_settings(tmp_path, {**env, "ANNOTATOR_API_TOKEN": SECRET}, need_token=False)
+
+
+# ---------------- the progress file ----------------
+def test_a_damaged_progress_file_repairs_itself(tmp_path):
+    p = Progress(tmp_path)
+    for n in range(1, 4):
+        p.record({"id": "a1", "user": "r1"}, segments=10, done=n)
+    p.path.write_text("{ cut off")
+    assert p.get("a1")["done"] == 2                                               # the newest backup
+    p.record({"id": "a1", "user": "r1"}, segments=10, done=4)
+    assert p.get("a1")["done"] == 4 and len(list(tmp_path.glob("progress.json.corrupt-*"))) == 1
+    for f in tmp_path.glob("progress.json*"):
+        f.write_text('{"a1": {"status": "finished"}}')                            # no usable backup either: the counts start again
+    p.record({"id": "a2", "user": "r1"}, segments=3, done=1)
+    assert p.all().keys() == {"a2"}
+
+
+def test_work_done_while_a_refusal_was_on_its_way_is_still_sent(tmp_path):
+    calls = []
+
+    class Slow:
+        def progress(self, aid, body):
+            calls.append(body["done"])
+            if len(calls) == 1:
+                p.record({"id": "a1", "user": "r1"}, segments=10, done=5)         # an autosave between the question and the answer
+                return 409
+            return 200
+    p = Progress(tmp_path, Slow())
+    p.record({"id": "a1", "user": "r1"}, segments=10, done=1)
+    p.flush()
+    assert not p.get("a1")["conflict"] and len(p.pending()) == 1
+    p.flush()
+    assert calls == [1, 5] and p.pending() == []

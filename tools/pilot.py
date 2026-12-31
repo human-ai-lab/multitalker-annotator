@@ -23,8 +23,8 @@ list. overlap / overlap_with of a turn are derived from those intervals with cor
 entirely inside another speaker's pause gives no overlap. `segments` stay the turns, which is what `corpus validate`
 reads; it recomputes overlap from the turns' edges, so QA (qa()) checks the flags against `speech` itself.
 
-Nothing is invented on export: no emotion (HAI001's is a self-report), language "ja" and no spans
-(language_spans is not one of the three tasks). `metadata.annotation` says who wrote the file (annotator and role).
+Nothing is invented on export: no emotion (none of the three tasks asks for one), and the language is always "ja".
+`metadata.annotation` says who wrote the file (annotator and role).
 
 The primary and the independent second annotation never mix: work_<annotator>.json records its role, the exports are
 stamped, and a run that would resume or overwrite another annotator's (or the other role's) file refuses. On startup
@@ -40,6 +40,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -52,15 +53,8 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, Request
 
 from tools import fsio
-
-try:
-    import fcntl
-except ImportError:   # Windows
-    fcntl = None
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
+from tools.common import CHANGED, follows, history_mode, in_range
+from tools.fsio import fcntl
 
 TASKS = ("segmentation_review", "transcription", "qa")
 MERGE_GAP_S = 1.0           # protocol: ASR draft on VAD turns merged across gaps up to 1 s
@@ -215,12 +209,15 @@ def asr_flag(g: dict) -> dict:
     return {"asr": True} if g.get("asr") is True and str(g.get("text") or "").strip() else {}
 
 
+@in_range
 def parse_work(t: dict) -> dict:
     """The working state in a work_<annotator>.json document; a ValueError (or KeyError/TypeError/AttributeError) if its
     shape is wrong. The one rule for 'can this file be opened', shared by the loader, the backups and --recover."""
     raw = t.get("segments", [])
     if not isinstance(raw, list):
         raise ValueError("'segments' is not a list")
+    if not all(math.isfinite(float(g[k])) for g in raw for k in ("start", "end")):   # Infinity: a page could not read the answer
+        raise ValueError("a segment without usable times")
     segs = [{"id": str(g.get("id", "")), "device": g["device"], "start": g["start"], "end": g["end"], "text": g.get("text", ""),
              "flag": g.get("flag", ""), "reviewed": bool(g.get("reviewed"))} | asr_flag(g) for g in raw]
     return {"rev": int(t.get("rev", 0)), "segments": segs, "digest": str(t.get("digest") or ""), "writer": str(t.get("writer") or ""),
@@ -583,9 +580,9 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             if src:   # the ids this turn was split from, nearest first (an older page sends one id)
                 src = src if isinstance(src, list) else [src]
                 parents[seg["id"]] = [re.sub(r"[^\w-]", "", str(x))[:32] for x in src[:MAX_CHAIN]]
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
             raise HTTPException(400, "bad segment")
-        if dev not in meta["devices"] or not (0 <= s < e) or not seg["id"]:
+        if not isinstance(dev, str) or dev not in meta["devices"] or not (0 <= s < e < math.inf) or not seg["id"]:
             raise HTTPException(400, "bad segment")
         segs.append(seg)
     vad = read_json(p.sdir / "vad.json")
@@ -622,9 +619,9 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
             if work is not None and work["digest"] == digest and body.get("rev") == rev - 1:
                 _export(p, meta, vad, segs, overlap, speech, rev)   # this very save, retried after its answer was lost
                 return rev
-            if not (work is not None and body.get("rev") == rev - 1 and writer and work["writer"] == writer):
-                raise HTTPException(409, "transcript changed elsewhere")
-            # else: the previous revision is this window's own (its answer was lost, and the page was edited since)
+            if work is None or not follows(body.get("rev"), rev, work["writer"], writer):
+                raise HTTPException(409, CHANGED)
+            rev = max(rev, body["rev"])
         rev += 1
         doc = {"version": 1, "annotator": p.annotator, "second": p.second, "session": p.session, "rev": rev, "digest": digest, "writer": writer,
                "fingerprints": fingerprints(p), "saved_at": datetime.now().isoformat(timespec="seconds"),
@@ -632,12 +629,30 @@ def save(p: Pilot, meta: dict, body: dict, overlap, have=None) -> int:
         # The export is written before the work file, whose rev is the commit: whatever fails, the page's retry (same
         # rev) is accepted and the export is never behind the work file.
         _export(p, meta, vad, segs, overlap, speech, rev)
-        write_atomic(p.work, json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_work)
+        write_atomic(p.work, json.dumps(doc, indent=1, ensure_ascii=False), backup=True, valid=parse_work,
+                     history=history_mode(work["segments"] if work else [], segs))
     return rev
 
 
 def _export(p: Pilot, meta: dict, vad: dict, segs: list[dict], overlap, speech: dict, rev: int) -> None:
     write_atomic(p.final, json.dumps(to_session(p, meta, vad, segs, overlap, speech, rev), indent=1, ensure_ascii=False))
+
+
+def reexport(p: Pilot, meta: dict, overlap) -> bool:
+    """Write final.json again from the work file (after --recover or --restore, so the two say the same). False: no work
+    file with its speech intervals, or the export is somebody else's."""
+    with _lock:
+        work, vad = load_work(p), read_json(p.sdir / "vad.json")
+        if not work or not vad or work["speech"] is None or authorship_errors(p, work):
+            return False
+        _export(p, meta, vad, work["segments"], overlap, work["speech"], work["rev"])
+        return True
+
+
+def _written_by(p: Pilot, final: dict) -> bool:
+    """Is this export the annotator's own? It says who wrote it; one from before it did is theirs if they have a work file."""
+    ann = (final.get("metadata") or {}).get("annotation")
+    return (ann.get("annotator") == p.annotator and ann.get("role") == p.role) if ann else p.work.is_file()
 
 
 def qa(p: Pilot, validate, overlap=None) -> list[dict]:
@@ -646,8 +661,8 @@ def qa(p: Pilot, validate, overlap=None) -> list[dict]:
     validate recomputes overlap from the turns' edges; the export's overlap comes from its `speech` intervals, so
     validate is given the session without the overlap fields and the flags are checked against `speech` here."""
     final = read_json(p.final)
-    if final is None:
-        raise HTTPException(409, f"{p.final.name} has not been written yet: nothing saved to check.")
+    if final is None or not _written_by(p, final):   # an assignment that changed hands: the earlier annotator's text is not theirs to see
+        raise HTTPException(409, "Nothing of yours is saved in this session yet, so there is nothing to check.")
     issues = []
     if "speech" in final and overlap is not None:
         issues += check_overlap_flags(final, overlap)
@@ -743,15 +758,6 @@ def _parse_timelog(text: str, p: Pilot) -> tuple[list[str] | None, bool, str]:
     return columns, changed, "".join(out)
 
 
-def _lock_file(fd: int) -> None:
-    """Hold `fd` against the servers of other annotators on the same pilot folder, until it is closed."""
-    if fcntl:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    elif msvcrt:   # Windows locks bytes, not files: one far past the end, so that the log stays readable. Gives up after 10 s
-        os.lseek(fd, 1 << 30, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-
-
 def _read_all(fd: int) -> bytes:
     os.lseek(fd, 0, os.SEEK_SET)
     parts = []
@@ -821,7 +827,7 @@ def _log_block(p: Pilot, row: dict, key: str) -> bool:
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(log, flags, 0o644)
     try:
-        _lock_file(fd)
+        fsio.lock_fd(fd)   # against the servers of other annotators on the same pilot folder
         if key and keys.is_file() and key in keys.read_text(encoding="utf-8").split():
             return False
         _finish_upgrade(fd, log, journal)
@@ -897,9 +903,9 @@ def make_router(p: Pilot | None, validate, overlap=None, resolve=None, after_log
 
     @r.post("/api/pilot/s/{sid}/timelog")
     def timelog_route(request: Request, sid: str, body: dict = Body(...)):
-        q = pilot_of(request, sid)
         if bind:
             bind(request, body)   # shared server: the block must be by the user who is signed in now
+        q = pilot_of(request, sid)
         out = log_time(q, body)
         if after_log and not out.get("duplicate"):
             after_log(request, sid, out["logged"])   # a retried block (same key) must not count twice

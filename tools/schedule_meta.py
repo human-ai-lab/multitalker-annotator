@@ -27,6 +27,9 @@ def participants(meta: dict) -> set[str]:
     return ids
 
 
-def spoke_in(meta: dict, user_id: str) -> bool:
-    """Conflict of interest (HAI001 design: never assign an annotator to a recording they spoke in)."""
-    return bool(user_id) and user_id in participants(meta)
+def spoke_in(meta: dict, ids) -> bool:
+    """Conflict of interest (HAI001 design: never assign an annotator to a recording they spoke in). `ids`: one id, or all
+    the ids a person may be recorded under. Upper and lower case count as the same: refusing too much shows at once, and
+    letting a speaker in does not."""
+    mine = {str(i).casefold() for i in ([ids] if isinstance(ids, str) else ids) if i}
+    return bool(mine & {p.casefold() for p in participants(meta)})

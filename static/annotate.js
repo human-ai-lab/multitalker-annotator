@@ -2,6 +2,7 @@
 // segment four lines (as written / yomigana / pitch accent / romaji) and an emotion. Everything is
 // saved as you type.
 import { EMOTIONS } from "/static/emotions.js";
+import { wrapTag, bareTag } from "/static/tags.js";
 
 const $ = (id) => document.getElementById(id);
 const EMO = Object.fromEntries(EMOTIONS.map((e) => [e.id, e]));
@@ -160,8 +161,9 @@ function emoTint(e) {
 }
 const sortSegs = () => segs.sort((a, b) => a.start - b.start || a.device.localeCompare(b.device));
 const shownSegs = () => segs.filter((s) => (!filter || s.device === filter) && (!queueOnly || needsReview(s)));
-const rowOf = (id) => (id ? list.querySelector(`.an-row[data-id="${CSS.escape(id)}"]`) : null);
-const fieldEl = (id, f) => rowOf(id)?.querySelector(`textarea[data-f="${f}"]`);
+const rows = new Map();   // segment id -> its row, also while a filter keeps it out of the list
+const rowOf = (id) => { const r = rows.get(id); return r?.isConnected ? r : null; };
+const fieldEl = (id, f) => rowOf(id)?.els[f];
 
 function fmt(x, digits = 1) {
   const u = Math.round(Math.max(0, x) * 10 ** digits), per = 60 * 10 ** digits;
@@ -189,7 +191,7 @@ const assignText = (a) => a ? [a.role, a.pilot_id, a.due ? `due ${a.due}` : ""].
 
 async function showWho() {
   const r = await fetch("/auth/me").catch(() => null);
-  if (!r || !r.ok) return;   // a local run has no login
+  if (r?.status !== 200) return;   // a local run has no login (204)
   const u = await r.json();
   const bar = $("who");
   bar.replaceChildren();
@@ -201,7 +203,7 @@ async function showWho() {
     bar.append(d);
   }
   const t = document.createElement("span");
-  t.textContent = `${u.name}${u.name !== u.id ? ` (${u.id})` : ""} · ${u.role}`;
+  t.textContent = `${u.name}${u.name !== u.code ? ` (${u.code})` : ""} · ${u.role}`;   // the code names their files
   bar.append(t);
   if (u.role === "admin") {
     const l = document.createElement("a");
@@ -213,7 +215,13 @@ async function showWho() {
     const b = document.createElement("button");
     b.className = "ghost small";
     b.textContent = "Sign out";
-    b.onclick = async () => { await fetch("/auth/logout", { method: "POST", headers: JSON_HEADERS, body: "{}" }); location.href = "/auth/login"; };
+    b.onclick = async () => {
+      if (info && !(await flushSave()) && !confirm("Not everything on this page is saved. Sign out anyway? What is not saved is lost.")) return;
+      const r = await fetch("/auth/logout", { method: "POST", headers: JSON_HEADERS, body: "{}" }).catch(() => null);
+      if (!r?.ok) return toast("You are still signed in: the server cannot be reached.", "err", 8000);
+      dirty = false;   // decided above: no second question on leaving
+      location.href = "/auth/login";
+    };
     bar.append(b);
   }
   bar.hidden = false;
@@ -227,18 +235,35 @@ function doneInit() {
   isDone = info.assignment?.status === "done";
   b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
   b.onclick = async () => {
-    const r = await fetch(api("/done"), { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ done: !isDone, as: info.as }) });
-    if (!r.ok) return toast("Could not tell the server", "err", 4000);
-    isDone = (await r.json()).done;
-    b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
+    const empty = segs.filter((s) => !s.text.trim()).length, asr = segs.filter((s) => s.asr && s.text.trim()).length, flagged = PILOT ? segs.filter(needsReview).length : 0;
+    const left = [empty && `${empty} without text`, asr && `${asr} with speech recognizer text nobody checked`, flagged && `${flagged} flagged and not reviewed`].filter(Boolean);
+    if (!isDone && (left.length || !segs.length) &&
+        !confirm(`${segs.length ? `Of the ${segs.length} segments, ${left.join(", ")}` : "There are no segments yet"}. Mark this recording as done anyway?`)) return;
+    b.disabled = true;
+    try {
+      if (!isDone && !(await flushSave())) return toast("Not marked as done: not everything is saved yet. Try again once it says Saved.", "err", 8000);
+      const r = await fetch(api("/done"), { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ done: !isDone, as: info.as }) }).catch(() => null);
+      const j = await r?.json().catch(() => null);
+      if (!r?.ok || !j) return toast(`The server did not take this: ${reason(j) || (r ? `HTTP ${r.status}` : "it cannot be reached")}`, "err", 8000);
+      isDone = j.done;
+      b.textContent = isDone ? "Done ✓ (reopen)" : "Mark done";
+    } finally {
+      b.disabled = false;
+    }
   };
 }
 
 // ---------------- session list ----------------
 async function showPicker(error) {
   $("picker").hidden = false;
-  if (error) toast(error, "err", 6000);
-  const all = await (await fetch("/api/annotate/sessions")).json();
+  if (error) toast(error, "err", 12000);
+  const r = await fetch("/api/annotate/sessions").catch(() => null), all = await r?.json().catch(() => null);
+  if (r?.status === 401) return signInHere();
+  if (!r?.ok || !Array.isArray(all)) {
+    $("noSessions").hidden = false;
+    $("noSessions").textContent = `The recordings could not be listed: ${reason(all) || (r ? `HTTP ${r.status}` : "the server cannot be reached")}. Reload the page to try again.`;
+    return;
+  }
   $("noSessions").hidden = all.length > 0;
   $("sessions").replaceChildren(...all.map((s) => {
     const a = document.createElement("a");
@@ -250,20 +275,22 @@ async function showPicker(error) {
     a.querySelector(".muted").textContent = [when, s.duration != null ? fmt(s.duration, 0) : "", s.tracks.join(", "),
       s.timeline === "aligned" ? "aligned" : "", schedText(s.schedule), assignText(s.assignment)].filter(Boolean).join(" · ");
     const flag = a.querySelector(".flag");
-    flag.textContent = s.unavailable ? "not available here" : s.unreadable ? "transcript unreadable" : s.segments ? `${s.done} / ${s.segments}` : "not started";
-    flag.classList.toggle("ok", !s.unreadable && s.segments > 0 && s.done === s.segments);
+    const done = s.assignment?.status === "done";
+    flag.textContent = s.broken ? "session.json unreadable" : s.unavailable ? "not available here" : s.unreadable ? "transcript unreadable" : (s.segments ? `${s.done} / ${s.segments}` : "not started") + (done ? " · done ✓" : "");
+    flag.classList.toggle("ok", !s.unreadable && (done || (s.segments > 0 && s.done === s.segments)));
     return a;
   }));
 }
 
 // ---------------- open a session ----------------
 async function openSession() {
-  const r = await fetch(api());
-  if (!r.ok) {  // 404: no such session; anything else carries the reason (pilot mode refuses a recording it cannot use)
-    const why = r.status === 404 ? "" : (await r.json().catch(() => ({}))).detail;
-    return showPicker(typeof why === "string" && why ? why : `Session "${sid}" was not found.`);
+  const r = await fetch(api()).catch(() => null), j = await r?.json().catch(() => null);
+  if (r?.status === 401) return signInHere();
+  if (!r?.ok || !j) {  // 404: no such session; anything else carries the reason (pilot mode refuses a recording it cannot use)
+    return showPicker(!r ? "The server cannot be reached. Reload the page to try again." : r.status === 404 ? `Session "${sid}" was not found.`
+      : reason(j) || `Session "${sid}" could not be opened (HTTP ${r.status}).`);
   }
-  info = await r.json();
+  info = j;
   document.title = `${info.name} · Transcribe`;
   $("title").textContent = info.name;
   $("sched").textContent = [schedText(info.schedule), assignText(info.assignment)].filter(Boolean).join(" · ");
@@ -286,6 +313,16 @@ async function openSession() {
   showTapped = tracks.some((x) => x.emotions.some((e) => e[2] !== DEFAULT_EMOTION));
   laneH = EMO_H + (tracks.length <= 2 ? 120 : tracks.length <= 4 ? 92 : 72);
 
+  if (info.damaged?.length) {
+    notice("damaged", `The audio of ${info.damaged.join(", ")} cannot be read: the file is damaged or empty. Tell whoever keeps the recordings.`);
+  }
+  if (info.damaged_files?.length) {
+    const lost = { "emotions.tsv": "the emotions that were tapped", "markers.tsv": "the markers", "alignment.json": "the sync chirps", "video.json": "the face videos" };
+    notice("hints", `Damaged in this recording's folder: ${info.damaged_files.join(", ")}. The page works without ${info.damaged_files.map((f) => lost[f]).join(", ")}. Tell whoever keeps the recordings.`);
+  }
+  if (info.unaligned_transcript) {
+    notice("unaligned", "There is a transcript of this recording from before its tracks were aligned. Its times do not fit any more, so it is not shown here; the file is still in the recording's folder.");
+  }
   const hidden = Object.entries(info.hidden || {});
   if (hidden.length) {  // the server keeps these on every save; the page just cannot show a segment without its track
     banner("No audio for " + hidden.map(([d, n]) => `${d} (${n} segment${n === 1 ? "" : "s"})`).join(", ") +
@@ -335,17 +372,36 @@ async function openSession() {
   renderList();
   tracks.forEach(loadPeaks);
   new ResizeObserver(() => { layout(); setZoom(pps); }).observe(scroller);
+  if (!FIELD_SIZING) {
+    let width = 0;
+    new ResizeObserver(() => { if (list.clientWidth !== width) { width = list.clientWidth; look(); } }).observe(list);
+  }
   requestAnimationFrame(tick);
 }
 
-function banner(text) {
-  $("banner").hidden = false;
-  $("banner").textContent = text;
+// The banner has one line per subject, so what was said when the page opened is still there after a problem with saving came
+// and went. `content`: texts and elements; none: that line goes.
+const notices = new Map();
+function notice(key, ...content) {
+  if (content.length) notices.set(key, content); else if (!notices.delete(key)) return;
+  $("banner").replaceChildren(...[...notices.values()].map((c) => {
+    const p = document.createElement("p");
+    p.append(...c);
+    return p;
+  }));
+  $("banner").hidden = !notices.size;
+}
+const banner = (text) => notice("open", text);
+function link(text, href) {   // in a new tab: this page may hold what is not saved yet
+  const a = document.createElement("a");
+  return Object.assign(a, { textContent: text, href, target: "_blank" });
 }
 
 // The server sends (min, max) per ~5 ms. Halve it repeatedly so any zoom level reads ~1 value per pixel.
 async function loadPeaks(tr) {
-  const buf = new Int8Array(await (await fetch(tr.peaks)).arrayBuffer());
+  const r = await fetch(tr.peaks).catch(() => null), raw = r?.ok ? await r.arrayBuffer().catch(() => null) : null;
+  if (!raw) return toast(`The waveform of ${tr.speaker} could not be loaded. Reload the page to try again.`, "err", 8000);
+  const buf = new Int8Array(raw);
   let n = buf.length >> 1, lo = new Int8Array(n), hi = new Int8Array(n);
   for (let i = 0; i < n; i++) { lo[i] = buf[2 * i]; hi[i] = buf[2 * i + 1]; }
   const mips = [{ lo, hi, n }];
@@ -551,14 +607,36 @@ audio.addEventListener("loadedmetadata", () => {
 });
 audio.addEventListener("play", () => { $("play").textContent = "❚❚"; });
 audio.addEventListener("pause", () => { $("play").textContent = "▶"; });
-audio.addEventListener("error", () => { if (srcUrl) toast("This track could not be played.", "err"); });
+// Why the browser could not load a track or a face video: what the server says about it, or "" if the file is there and
+// this browser cannot play it. A media element itself never tells.
+async function whyNot(url) {
+  try {
+    const r = await fetch(url, { headers: { Range: "bytes=0-0" } });
+    if (r.status === 401) signedOut();
+    return r.ok ? "" : r.status === 401 ? "you are signed out" : reason(await r.json().catch(() => null)) || `HTTP ${r.status}`;
+  } catch {
+    return "the server cannot be reached";
+  }
+}
+audio.addEventListener("error", async () => {
+  if (!srcUrl) return;
+  const url = srcUrl;
+  srcUrl = "";   // the next Play asks for it again (a failed element never does): the server may be back, or somebody signed in
+  audio.pause();
+  const why = await whyNot(url);
+  toast(`This track could not be played${why && `: ${why}`}.`, "err");
+});
 
 function seek(x) {
   t = clamp(x, 0, duration);
   if (audio.readyState >= 1) audio.currentTime = t; else pendingSeek = t;
   placePlayhead();
 }
-function play() { audio.play().catch(() => {}); }
+function play() {
+  setSource();   // both do nothing unless loading failed
+  setFace();
+  audio.play().catch(() => {});
+}
 function toggle() {
   if (!audio.paused) return audio.pause();
   stopAt = null;
@@ -612,7 +690,7 @@ function tick() {
 // valence (across: unpleasant 1 .. pleasant 9) and arousal (up: sleepy 1 .. aroused 9). Under it, the cognitive
 // and social cards hold the RATING_SCALES: rows of 9 numbers and yes/no chips.
 const face = $("face");
-let faceDev = null, faceText = null;
+let faceDev = null, faceText = null, faceFailed = false;
 const NS = "http://www.w3.org/2000/svg", CELL = 11;   // 9 cells of 11 units: the grid spans 0..99
 
 function sideInit() {
@@ -625,7 +703,14 @@ function sideInit() {
   for (const b of document.querySelectorAll(".an-clear")) {
     b.onclick = () => { const s = segById(sel); if (s) setAffect(s, Object.fromEntries(DIMS[b.dataset.dim].map((k) => [k, isFlag(k) ? false : null]))); };
   }
-  face.addEventListener("error", () => { if (face.getAttribute("src")) faceMsg("This face video could not be played."); });
+  face.addEventListener("error", async () => {
+    const url = face.getAttribute("src"), dev = faceDev;
+    if (!url) return;
+    const why = await whyNot(url);
+    if (faceDev !== dev) return;   // on another speaker by now
+    faceFailed = !!why;
+    faceMsg(`This face video could not be played${why && `: ${why}`}.`);
+  });
   showSide();
 }
 
@@ -737,17 +822,16 @@ function renderAffect() {
     : s.valence == null ? "Not rated yet: click the grid." : `Valence ${s.valence} · arousal ${s.arousal}`;
 }
 
+// e.g. "V7 A3 · E6 L4 confused · D5 R6": affective · cognitive · social, only what is rated
+const RATING_CODE = { valence: "V", arousal: "A", ...Object.fromEntries(RATING_SCALES.map((r) => [r.k, r.code])) };
+const affectText = (s) => Object.values(DIMS).map((keys) => keys.map((k) =>
+  (isFlag(k) ? (s[k] ? k : "") : s[k] == null ? "" : `${RATING_CODE[k]}${s[k]}`)).filter(Boolean).join(" ")).filter(Boolean).join(" · ");
+
 function showAffect(row, s) {
-  const b = row?.querySelector(".an-aff");
-  if (!b) return;
-  // e.g. "V7 A3 · E6 L4 confused · D5 R6": affective · cognitive · social, only what is rated
-  const groups = Object.values(DIMS).map((keys) => keys.map((k) => {
-    if (isFlag(k)) return s[k] ? k : "";
-    const code = k === "valence" ? "V" : k === "arousal" ? "A" : RATING_SCALES.find((r) => r.k === k).code;
-    return s[k] == null ? "" : `${code}${s[k]}`;
-  }).filter(Boolean).join(" ")).filter(Boolean);
-  b.hidden = !groups.length;
-  b.textContent = groups.join(" · ");
+  if (!row) return;
+  const text = row.shown.affect = affectText(s);
+  row.els.affect.hidden = !text;
+  row.els.affect.textContent = text;
 }
 
 function setAffect(s, patch) {
@@ -777,15 +861,16 @@ function setFace() {
     faceMsg(tr ? "No face video for this speaker." : "");
     return;
   }
-  if (faceDev === active) return;
+  if (faceDev === active && !faceFailed) return;
   faceDev = active;
+  faceFailed = false;
   faceMsg("Loading…");   // the first load of a video can take a few seconds (the server prepares it once)
   face.src = v.url;
 }
 
 // Called every frame: follow the playhead, at the audio's speed (corrected for the video's clock drift).
 function syncFace() {
-  if (!faceDev || $("side").hidden || $("faceCard").hidden || face.readyState < 1) return;
+  if (!faceDev || faceFailed || $("side").hidden || $("faceCard").hidden || face.readyState < 1) return;
   const v = trackOf(faceDev).video;
   const vt = (t - v.offset) / v.rate;
   const end = Number.isFinite(face.duration) ? face.duration : v.duration;
@@ -958,30 +1043,44 @@ scroller.addEventListener("wheel", (e) => {
 
 // ---------------- segment list ----------------
 const FIELD_SIZING = CSS.supports("field-sizing", "content");
-function grow(ta) {
-  if (FIELD_SIZING || !ta.offsetParent) return;
-  ta.style.height = "auto";
-  ta.style.height = `${ta.scrollHeight + 2}px`;
+function grow(...tas) {   // measured together, then set together: one by one, every box would lay out the whole list again
+  if (FIELD_SIZING) return;
+  tas = tas.filter((ta) => ta.offsetParent);
+  for (const ta of tas) ta.style.height = "auto";
+  const h = tas.map((ta) => ta.scrollHeight);
+  tas.forEach((ta, i) => { ta.style.height = `${h[i] + 2}px`; });
+}
+
+// A recording has a thousand rows and more, so a row is built once and kept. Whoever writes a part of a row (these functions)
+// notes in `row.shown` what it shows now; renderList builds a row again only when that is not what the segment says (`shows`).
+const timeKey = (s) => `${s.start} ${s.end}`;
+const flagKey = (s) => [s.flag, !!s.reviewed, !!s.asr && task !== "segmentation_review"].join(" ");
+const pitchKey = (s) => `${s.kana}\n${s.pitch}`;
+function shows(row, s) {
+  const has = row.shown;
+  return has.time === timeKey(s) && has.emotion === s.emotion && has.flag === flagKey(s) && has.affect === affectText(s)
+    && (has.pitch == null || has.pitch === pitchKey(s)) && FIELDS.every((f) => row.els[f.key].value === s[f.key]);
 }
 
 function setTime(row, s) {
-  row.querySelector(".an-time").innerHTML = `${fmt(s.start)} – ${fmt(s.end)} <small>${(s.end - s.start).toFixed(1)} s</small>`;
+  row.shown.time = timeKey(s);
+  row.els.time.innerHTML = `${fmt(s.start)} – ${fmt(s.end)} <small>${(s.end - s.start).toFixed(1)} s</small>`;
 }
 
-// The emotion picker of a row: every emotion of emotions.js, in the colour of the one chosen.
+// The emotion picker of a row: every emotion of emotions.js (they are in the row's template), in the colour of the one chosen.
 function showEmotion(row, s) {
-  const pick = row?.querySelector(".an-emo");
-  if (!pick) return;
-  const ids = EMOTIONS.map((e) => e.id);
-  if (!ids.includes(s.emotion)) ids.push(s.emotion);
-  pick.replaceChildren(...ids.map((id) => new Option(emoLabel(emoOf(id)), id)));
+  if (!row) return;
+  const pick = row.els.emotion;
+  row.shown.emotion = s.emotion;
+  if (!EMO[s.emotion] && ![...pick.options].some((o) => o.value === s.emotion)) pick.append(new Option(emoLabel(emoOf(s.emotion)), s.emotion));
   pick.value = s.emotion;
   pick.style.setProperty("--e", emoOf(s.emotion).color);
 }
 
 function showFlag(row, s) {
-  const b = row?.querySelector(".an-flag");
-  if (!b) return;
+  if (!row) return;
+  const b = row.els.flag;
+  row.shown.flag = flagKey(s);
   if (!PILOT) {  // the default page: text drafted by tools.asr_draft, not checked yet
     b.hidden = !s.asr;
     b.textContent = "⚠ ASR text: check";
@@ -989,7 +1088,7 @@ function showFlag(row, s) {
     b.title = "This text was written by the speech recognizer. Listen, correct it, then mark it checked (R).";
     return;
   }
-  row.querySelector('[data-act="asr"]').hidden = !s.asr || task === "segmentation_review";   // that task is about the edges
+  row.els.asr.hidden = !s.asr || task === "segmentation_review";   // that task is about the edges
   b.hidden = !s.flag;
   b.textContent = s.reviewed ? "✓ reviewed" : "⚠ check: crosstalk";
   b.classList.toggle("done", !!s.reviewed);
@@ -1031,12 +1130,8 @@ function check(label, key, value) {
     : "There are non-Latin characters left in the romaji";
 }
 
-function rowEl(s) {
-  const tr = trackOf(s.device), row = document.createElement("div");
-  row.className = "an-row";
-  row.dataset.id = s.id;
-  row.style.setProperty("--c", tr.color);
-  row.innerHTML = `
+const ROW = document.createElement("template");
+ROW.innerHTML = `<div class="an-row">
     <div class="an-meta">
       <button class="an-rowplay" data-act="play" tabindex="-1" title="Play this segment">▶</button>
       <span class="an-time"></span><span class="an-who"></span><button class="an-flag" data-act="rev" tabindex="-1" hidden></button>
@@ -1050,13 +1145,11 @@ function rowEl(s) {
       <button data-act="split" tabindex="-1" title="Cut at the playhead (S). With the cursor in the text, the text is cut there too.">Split</button>
       <button data-act="merge" tabindex="-1" title="Join with this speaker's next segment (M)">Merge ↓</button>
       <button data-act="del" class="del" tabindex="-1" title="Delete this segment (Delete)">Delete</button>
-    </div>`;
-  row.querySelector(".an-emo").title = `The emotion of this segment (number keys 1–${Math.min(9, EMOTIONS.length)} when it is selected)`;
-  setTime(row, s);
-  if (tracks.length > 1) row.querySelector(".an-who").textContent = tr.speaker;
-  showEmotion(row, s);
-  showFlag(row, s);
-  showAffect(row, s);
+    </div></div>`;
+{
+  const row = ROW.content.firstElementChild, pick = row.querySelector(".an-emo"), fields = row.querySelector(".an-fields");
+  pick.title = `The emotion of this segment (number keys 1–${Math.min(9, EMOTIONS.length)} when it is selected)`;
+  pick.append(...EMOTIONS.map((e) => new Option(emoLabel(e), e.id)));
   for (const f of FIELDS) {
     const label = document.createElement("label");
     label.className = "an-field";
@@ -1064,27 +1157,64 @@ function rowEl(s) {
     const tag = document.createElement("span");
     tag.textContent = f.tag;
     const ta = document.createElement("textarea");
-    Object.assign(ta, { rows: 1, value: s[f.key], placeholder: f.ph, lang: f.lang, spellcheck: false, autocapitalize: "off" });
+    Object.assign(ta, { rows: 1, placeholder: f.ph, lang: f.lang, spellcheck: false, autocapitalize: "off" });
     ta.dataset.f = f.key;
     label.append(tag, ta);
-    check(label, f.key, s[f.key]);
-    row.querySelector(".an-fields").append(label);
+    fields.append(label);
     if (f.key === "kana") {  // the pitch line sits right under the yomigana it belongs to
       const line = document.createElement("div");
       line.className = "an-field";
       line.dataset.f = "pitch";
       line.innerHTML = '<span>高低</span><div class="an-pitch" role="group" aria-label="Pitch accent, one mark per mora"></div>';
-      row.querySelector(".an-fields").append(line);
+      fields.append(line);
     }
   }
-  renderPitch(row, s);
+}
+
+function rowEl(s) {
+  const tr = trackOf(s.device), row = ROW.content.firstElementChild.cloneNode(true), one = (q) => row.querySelector(q);
+  row.dataset.id = s.id;
+  row.style.setProperty("--c", tr.color);
+  row.shown = { pitch: null };   // the pitch line is not built yet: see `near`
+  row.els = { time: one(".an-time"), flag: one('[data-act="rev"]'), asr: one('[data-act="asr"]'), emotion: one(".an-emo"), affect: one(".an-aff"), pitch: one(".an-pitch"),
+               ...Object.fromEntries(FIELDS.map((f) => [f.key, one(`textarea[data-f="${f.key}"]`)])) };
+  if (tracks.length > 1) one(".an-who").textContent = tr.speaker;
+  setTime(row, s);
+  showEmotion(row, s);
+  showFlag(row, s);
+  showAffect(row, s);
+  for (const f of FIELDS) {
+    row.els[f.key].value = s[f.key];
+    check(row.els[f.key].parentElement, f.key, s[f.key]);
+  }
+  near.observe(row);
   return row;
 }
 
+// Two things wait until a row comes near the view: its pitch line (a box per mora, tens of thousands in a long recording) and,
+// in a browser without `field-sizing`, the height of its text boxes, which has to be measured.
+const near = new IntersectionObserver((seen) => {
+  const come = seen.filter((e) => e.isIntersecting).map((e) => e.target);
+  for (const row of come) {
+    near.unobserve(row);
+    if (!list.classList.contains("one")) buildPitch(row);   // "one": the reading lines are switched off
+  }
+  grow(...come.flatMap((row) => FIELDS.map((f) => row.els[f.key])));
+}, { root: list, rootMargin: "800px 0px" });
+function look() {   // again, which rows are near: the reading lines were switched on, or the text wraps differently now
+  for (const row of rows.values()) { near.unobserve(row); near.observe(row); }
+}
+function buildPitch(row) {
+  const s = row.shown.pitch == null && segById(row.dataset.id);
+  if (s) renderPitch(row, s);
+}
+const refreshPitch = (row, s) => { if (row && row.shown.pitch != null) renderPitch(row, s); };   // not built yet: it will be from what `s` says then
+
 // One box per mora, grouped by word. H sits high and L / D sit low, so the row reads as the pitch contour.
 function renderPitch(row, s) {
-  const box = row.querySelector(".an-pitch"), M = morae(s.kana), p = pitchOf(s, M);
+  const box = row.els.pitch, M = morae(s.kana), p = pitchOf(s, M);
   const had = box.contains(document.activeElement) ? +document.activeElement.dataset.i : -1;
+  row.shown.pitch = pitchKey(s);
   if (!M.length) {
     const hint = document.createElement("span");
     hint.className = "muted";
@@ -1130,12 +1260,25 @@ function setPitch(s, i, mark) {
     if (ta) { ta.value = kana; ta._prev = kana; grow(ta); }
     draftReading(s.id, "kana", before);
   }
-  if (row) renderPitch(row, s);
+  refreshPitch(row, s);
   markDirty();
 }
 
 function focusLine(id, f) {
-  (f === "pitch" ? rowOf(id)?.querySelector(".an-mora") : fieldEl(id, f))?.focus();
+  const row = rowOf(id);
+  if (f !== "pitch") return row?.els[f].focus();
+  if (row) buildPitch(row);
+  row?.querySelector(".an-mora")?.focus();
+}
+
+// Have exactly these rows in the list, moving as few as possible: a row that stays where it is keeps the cursor and its place on the screen.
+function place(want) {
+  const keep = new Set(want);
+  for (const el of [...list.children]) if (!keep.has(el)) el.remove();
+  let at = list.firstChild;
+  for (const row of want) {
+    if (row === at) at = at.nextSibling; else list.insertBefore(row, at);
+  }
 }
 
 function renderList() {
@@ -1143,23 +1286,35 @@ function renderList() {
   const focus = focusRow && el.dataset.f ? { id: focusRow.dataset.id, f: el.dataset.f, pos: el.selectionStart } : null;
   const shown = shownSegs();
   if (shown.length) {
-    list.replaceChildren(...shown.map(rowEl));
+    place(shown.map((s) => {
+      let row = rows.get(s.id);
+      if (!row || !shows(row, s)) {
+        if (row) near.unobserve(row);
+        rows.set(s.id, row = rowEl(s));
+      }
+      return row;
+    }));
   } else {
     const d = document.createElement("div");
     d.className = "an-empty";
-    d.innerHTML = segs.length ? "<p>No segments for this speaker yet.</p>" : `
+    d.innerHTML = queueOnly ? `<p><b>Nothing left to review${filter ? " for this speaker" : ""}.</b><br>Every flagged turn is reviewed. “Flagged queue only” shows all turns again.</p>`
+      : segs.length ? "<p>No segments for this speaker yet.</p>" : `
       <p><b>No segments yet.</b><br>Auto-segment marks the speech in each track for you. You can also drag on a
       waveform to mark a segment by hand. Then type what was said.</p>
       <button data-act="draft">Auto-segment</button>`;
     list.replaceChildren(d);
   }
-  for (const ta of list.querySelectorAll("textarea")) grow(ta);
+  if (rows.size > segs.length) {   // rows of deleted segments (an Undo builds them again)
+    const ids = new Set(segs.map((s) => s.id));
+    for (const [id, row] of rows) if (!ids.has(id)) { near.unobserve(row); rows.delete(id); }
+  }
+  for (const row of list.querySelectorAll(".an-row.sel, .an-row.now")) row.classList.remove("sel", "now");
   rowOf(sel)?.classList.add("sel");
   nowId = null;
   for (const b of $("filter").children) b.classList.toggle("on", b.dataset.device === (filter || ""));
   if (focus) {
     const ta = fieldEl(focus.id, focus.f);
-    if (ta) { ta.focus(); ta.setSelectionRange(focus.pos, focus.pos); }
+    if (ta && ta !== document.activeElement) { ta.focus(); ta.setSelectionRange(focus.pos, focus.pos); }
   }
   progress();
 }
@@ -1249,7 +1404,7 @@ async function draftReading(id, from, prev, force = false) {
         // the cursor may already be in this line (Tab from the text arrives before the draft does):
         // the draft is then what later edits are compared with
         if (ta) { ta.value = value; ta._prev = value; grow(ta); check(ta.parentElement, key, value); }
-        if (key === "kana" && row) renderPitch(row, s);
+        if (key === "kana") refreshPitch(row, s);
       };
       if (from === "text") put("kana", r.kana, r.prev_kana);
       put("romaji", r.romaji, r.prev_romaji);
@@ -1274,11 +1429,14 @@ function doUndo() {
   const snap = undo.pop();
   $("undoBtn").disabled = !undo.length;
   if (!snap) return;
+  const had = new Set(segs.map((s) => s.id));
   segs = JSON.parse(snap);
   textUndoFor = null;
   if (!segById(sel)) sel = null;
   document.activeElement?.blur?.();
   changed();
+  const back = sel ? [] : segs.filter((s) => !had.has(s.id));
+  if (back.length === 1) select(back[0].id);   // the deleted one: show where it is
 }
 function changed() {  // after any structural edit
   sortSegs();
@@ -1353,16 +1511,21 @@ function remove(s) {
 
 async function autoSegment() {
   if (PILOT) return;  // the pilot's segmentation is vad.json, not the page's own draft
-  let devices = tracks.filter((tr) => !segs.some((s) => s.device === tr.device)).map((tr) => tr.device);
-  const replace = !devices.length;
-  if (replace) {
-    if (!confirm(`Replace all ${segs.length} segments with a new draft? What you typed goes too (Undo brings it back).`)) return;
-    devices = tracks.map((tr) => tr.device);
-  }
+  // A room mic hears everybody, so next to speakers it gets no draft of its own: that it has no segments does not mean there is something left to do.
+  const speakers = tracks.some((tr) => !tr.room) ? tracks.filter((tr) => !tr.room) : tracks;
+  const free = tracks.filter((tr) => !segs.some((s) => s.device === tr.device)), left = speakers.filter((tr) => free.includes(tr));
+  const replace = !left.length;
+  if (replace && !confirm(`Replace all ${segs.length} segments with a new draft? What you typed goes too (Undo brings it back).`)) return;
+  const devices = (replace ? tracks : free).map((tr) => tr.device);
   $("draftBtn").disabled = true;
   try {
-    const r = await (await fetch(api(`/draft?devices=${encodeURIComponent(devices.join(","))}`))).json();
-    if (!r.segments.length) return toast("No speech was found. Drag on a waveform to mark segments by hand.", "err");
+    const a = await fetch(api(`/draft?devices=${encodeURIComponent(devices.join(","))}`)), r = await a.json();
+    if (!a.ok) return toast(`Auto-segment failed: ${reason(r) || `HTTP ${a.status}`}`, "err", 12000);
+    if (!r.segments.length) {
+      const some = !replace && left.length < speakers.length;
+      return toast(`No speech was found${some ? ` for ${left.map((tr) => tr.speaker).join(", ")}` : ""}${r.source === "silence" ? "" : ` in ${r.source}`}. ` +
+        `Drag on a waveform to mark segments by hand.${some ? " The other speakers have segments already." : ""} ${r.warning || ""}`, "err", 12000);
+    }
     pushUndo();
     if (replace) segs = [];
     const drafted = [];
@@ -1372,6 +1535,7 @@ async function autoSegment() {
       segs.push(s);
     }
     changed();
+    if (r.warning) toast(r.warning, "err", 12000);
     if (r.asr_warning) toast(r.asr_warning, "err", 12000);   // the ASR file was there but could not be used: not the same as "the recognizer heard nothing"
     toast(`${r.segments.length} segments drafted from ${r.source === "silence" ? "the pauses in the audio" : r.source}` +
       (drafted.length ? `, ${drafted.length} with text from the speech recognizer: listen and correct it, then press R to mark it checked. ` : ". ") +
@@ -1418,7 +1582,7 @@ list.addEventListener("input", (e) => {
   if (!ta) return;
   const row = ta.closest(".an-row"), s = segById(row.dataset.id), f = ta.dataset.f;
   if (textUndoFor !== s.id + f) { pushUndo(); textUndoFor = s.id + f; }  // one undo step per visit to a line
-  if (f === "kana") { setKana(s, ta.value); renderPitch(row, s); } else s[f] = ta.value;
+  if (f === "kana") { setKana(s, ta.value); buildPitch(row); renderPitch(row, s); } else s[f] = ta.value;
   grow(ta);
   check(ta.parentElement, f, ta.value);
   if (PILOT && f === "text" && s.asr) { s.asr = false; showFlag(row, s); }  // corrected by hand: no longer the ASR draft
@@ -1463,15 +1627,54 @@ list.addEventListener("keydown", (e) => {
 });
 
 // ---------------- saving ----------------
-let dirty = false, saving = false, conflict = false, saveTimer = 0;
+// What was typed stays on the page until the server has it. Only a transcript changed in another window ends that; after
+// everything else (signed out, no connection, a damaged file on the server) the page says what is wrong, keeps trying, and
+// saves by itself once it is put right.
+let dirty = false, saving = false, conflict = false, saveTimer = 0, fails = 0;
+const RETRY = 3000, RETRY_SLOW = 15000;   // ms; the second when somebody has to do something first
+const reason = (j) => (typeof j?.detail === "string" ? j.detail : j?.detail?.message || "");   // the server's own words
 function saveState(text, bad = false) {
   $("saveState").textContent = text;
   $("saveState").classList.toggle("bad", bad);
 }
+function signInHere() { location.href = `/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`; }   // nothing on the page to lose
+function signedOut() {
+  notice("save", "You are signed out, so nothing is saved right now. What you typed is still on this page: leave it open, ",
+    link("sign in again in a new tab", "/auth/login?next=%2Fannotate"), " and come back here. It is then saved by itself.");
+}
+function cannotSave(r, j) {   // what the banner says about a save the server refused; how long until the next try
+  const what = j?.detail?.reason;
+  saveState("Not saved", true);
+  if (r.status === 409 && what === "changed") {
+    conflict = true;
+    const keep = document.createElement("button");
+    Object.assign(keep, { className: "small", textContent: "Download what is on this page", onclick: downloadPage });
+    notice("save", "This transcript was changed in another window. Reload this page to continue; what you changed here since the last save is not saved. ", keep);
+  } else if (r.status === 401) signedOut();
+  else if (j?.must_change) notice("save", "Nothing is saved until you have chosen your own password: ", link("choose it in a new tab", "/auth/login"), ", then come back here.");
+  else if (what === "other_user") {
+    notice("save", `This page was opened by ${info.as}, and now somebody else is signed in in this browser, so nothing is saved. To keep what you typed here, `,
+      link("sign in as yourself in a new tab", "/auth/login?next=%2Fannotate"), " and come back. Otherwise reload the page.");
+  } else {
+    const why = r.status === 413 ? "it is too large for the server (its proxy limits the size of a request)" : r.status === 404 ? (info.as ? "this recording is not yours to open any more" : "the recording's folder is not there any more")
+      : reason(j) || `HTTP ${r.status}`;   // (info.as: only on a shared server)
+    notice("save", `The server does not save this transcript: ${why.replace(/\.$/, "")}. What you typed is still on this page: leave it open${info.as ? " and tell the admin" : ""}. ` +
+      "It is saved by itself once that is put right.");
+  }
+  return RETRY_SLOW;
+}
+function downloadPage() {   // a table to copy from after the reload, with the columns of transcript.tsv
+  const cell = (v) => String(v ?? "").replace(/[\t\r\n]+/g, " ");
+  const lines = segs.map((s) => [trackOf(s.device).speaker, s.device, s.start.toFixed(3), s.end.toFixed(3), (s.end - s.start).toFixed(3),
+    s.emotion, s.text, s.kana, s.pitch, s.romaji].map(cell).join("\t"));
+  const url = URL.createObjectURL(new Blob([["speaker\tdevice\tstart_s\tend_s\tdur_s\temotion\ttext\tkana\tpitch\tromaji", ...lines, ""].join("\n")], { type: "text/tab-separated-values" }));
+  Object.assign(document.createElement("a"), { href: url, download: `${sid}_not_saved.tsv` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 function markDirty() {
   dirty = true;
   if (conflict) return;
-  saveState("Saving…");
+  if (!$("saveState").classList.contains("bad")) saveState("Saving…");   // else it stays "Not saved" until something is
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 700);
 }
@@ -1480,30 +1683,41 @@ async function save() {
   clearTimeout(saveTimer);
   saving = true;
   dirty = false;
-  let failed = false;
+  let wait = 300;
   try {
-    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ rev, writer: WRITER, segments: segs, marks: true, as: info.as }) });
-    if (r.status === 409) {
-      const why = (await r.json().catch(() => ({}))).detail;   // `as`: the page was opened as someone else than the one signed in now
-      conflict = dirty = true;
-      banner(why?.reason === "other_user" ? why.message : "This transcript was changed in another window. Reload this page to continue; what you changed here " +
-        "since the last save is not saved.");
-      saveState("Not saved", true);
-    } else if (!r.ok) {
-      throw new Error(String(r.status));
-    } else {
-      rev = (await r.json()).rev;
+    const r = await fetch(api("/transcript"), { method: "PUT", headers: JSON_HEADERS, signal: AbortSignal.timeout?.(60000),   // a connection that died must not block the next try
+      body: JSON.stringify({ rev, writer: WRITER, segments: segs, marks: true, as: info.as }) });
+    const j = await r.json().catch(() => null);
+    if (r.ok && Number.isInteger(j?.rev)) {
+      rev = j.rev;
+      fails = 0;
+      notice("save");
       if (!dirty) saveState("Saved");
-    }
-  } catch {
-    failed = dirty = true;
+    } else if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
+      dirty = true;
+      wait = cannotSave(r, j);
+    } else throw new Error(reason(j) || `HTTP ${r.status}`);
+  } catch (e) {   // no connection, the server restarting, an error in it
+    dirty = true;
+    wait = RETRY;
     saveState("Not saved, retrying…", true);
+    if (++fails >= 4) {
+      notice("save", `Nothing could be saved for a while (${e instanceof TypeError || e?.name === "TimeoutError" ? "the server cannot be reached" : e.message}). ` +
+        "What you typed is still on this page: leave it open. It is saved by itself as soon as the server answers.");
+    }
   }
   saving = false;
-  if (dirty && !conflict) saveTimer = setTimeout(save, failed ? 3000 : 300);
+  if (dirty && !conflict) saveTimer = setTimeout(save, wait);
 }
 addEventListener("beforeunload", (e) => { if (dirty || saving) { e.preventDefault(); e.returnValue = ""; } });
-document.addEventListener("visibilitychange", () => { if (document.hidden) save(); });
+async function comeBack() {   // to this page, perhaps from signing in in another tab: no need to wait for the next try
+  if (!notices.has("save")) return;
+  if (dirty) save();
+  else if ((await fetch("/auth/me").catch(() => null))?.ok) notice("save");
+}
+document.addEventListener("visibilitychange", () => (document.hidden ? save() : comeBack()));
+addEventListener("focus", comeBack);
+addEventListener("online", () => save());
 
 // ---------------- toolbar + keyboard ----------------
 $("play").onclick = toggle;
@@ -1528,7 +1742,7 @@ $("scripts3").checked = three;
 list.classList.toggle("one", !three);
 $("scripts3").onchange = () => {
   list.classList.toggle("one", !$("scripts3").checked);
-  for (const ta of list.querySelectorAll("textarea")) grow(ta);
+  look();
   try { localStorage.setItem("an.scripts3", $("scripts3").checked ? "1" : "0"); } catch { /* ignore */ }
 };
 
@@ -1537,6 +1751,10 @@ $("scripts3").onchange = () => {
 document.addEventListener("click", (e) => { if (e.detail > 0) e.target.closest?.("button:not(.an-mora)")?.blur(); });
 
 document.addEventListener("keydown", (e) => {
+  if (info && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {   // out of habit: the browser would save the web page
+    e.preventDefault();
+    return save();
+  }
   if (!info || e.target.closest("textarea, input, select, button, a, dialog")) return;
   const s = segById(sel), mod = e.metaKey || e.ctrlKey;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -1568,13 +1786,13 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { re
 // for breaks; "Training" blocks are not logged (the protocol leaves the first 30 min out).
 const TASK_LABEL = { segmentation_review: "Segmentation review", transcription: "Transcription", qa: "QA" };
 const TAGS = [
-  { id: "F", label: "(F …)", title: "Filler: wraps the selection, or opens (F ) here. Alt+F", wrap: "F" },
-  { id: "B", label: "(B …)", title: "Backchannel: wraps the selection, or opens (B ) here. Alt+B", wrap: "B" },
+  { id: "F", label: "(F …)", title: "Filler: wraps the selection, or opens (F ) here; again takes it off. Alt+F", wrap: "F" },
+  { id: "B", label: "(B …)", title: "Backchannel: wraps the selection, or opens (B ) here; again takes it off. Alt+B", wrap: "B" },
   { id: "LAUGH", label: "(LAUGH)", title: "Laughter" },
   { id: "NOISE", label: "(NOISE)", title: "Non-speech noise" },
   { id: "?", label: "(?)", title: "Unintelligible" },
 ];
-let task = null, tmr = { acc: 0, since: null }, tmrKey = "", tmrTick = 0, qaRun = 0, queueBtn = null;
+let task = null, tmr = { acc: 0, since: null, last: 0 }, tmrKey = "", tmrTick = 0, qaRun = 0, queueBtn = null;
 // The workspace id used to be the folder alone; it now includes annotator and role. A timer or unsent blocks kept
 // under the old id belong to the primary annotation: move them over once.
 function migrateTimer(legacy) {
@@ -1597,9 +1815,8 @@ function pilotInit() {
   tmrKey = `an.pilot.${PILOT.workspace}.${PILOT.annotator}`;
   migrateTimer(PILOT.legacy_workspace);  // per workspace: another pilot folder on this port is not this timer
   $("title").textContent += ` · ${PILOT.id} · ${PILOT.annotator}${PILOT.second ? " (second annotator)" : ""}`;
-  const msg = [...(PILOT.warnings || [])];
-  msg.push(`vad.json: ${PILOT.vad_flagged} of ${PILOT.vad_segments} segments flagged crosstalk_suspect. Saved as ${PILOT.final}.`);
-  banner(msg.join(" "));
+  if (PILOT.warnings?.length) banner(PILOT.warnings.join(" "));
+  $("sched").textContent = [$("sched").textContent, `vad.json: ${PILOT.vad_flagged} of ${PILOT.vad_segments} flagged crosstalk_suspect`, `saved as ${PILOT.final}`].filter(Boolean).join(" · ");
   $("pTasks").replaceChildren(...PILOT.tasks.map((k, i) => {
     const b = document.createElement("button");
     b.dataset.task = k;
@@ -1610,7 +1827,7 @@ function pilotInit() {
   try {  // a block that was running when the page closed: count only until the last tick, and come back paused
     const o = JSON.parse(localStorage.getItem(tmrKey) || "null");
     if (o && PILOT.tasks.includes(o.task)) {
-      tmr = { acc: (o.acc || 0) + (o.since ? Math.max(0, (o.last || o.since) - o.since) : 0), since: null };
+      tmr = { acc: (o.acc || 0) + (o.since ? Math.max(0, (o.last || o.since) - o.since) : 0), since: null, last: 0 };
       task = o.task;
       $("pTrain").checked = !!o.train;
     }
@@ -1622,26 +1839,37 @@ function pilotInit() {
   sendBlocks();
 }
 
-function elapsedMs() { return tmr.acc + (tmr.since ? Date.now() - tmr.since : 0); }
+const ASLEEP = 180000;   // ms without a tick: the computer slept (a tab in the background still ticks once a minute)
+function elapsedMs() {
+  const now = Date.now();
+  if (tmr.since && now - tmr.last > ASLEEP) {   // a closed laptop is not working time either
+    toast(`The timer did not run for ${Math.round((now - tmr.last) / 60000)} min (the computer was asleep): that is not counted.`, "", 20000);
+    tmr = { acc: tmr.acc + Math.max(0, tmr.last - tmr.since), since: now, last: now };
+  }
+  tmr.last = now;
+  return tmr.acc + (tmr.since ? Math.max(0, now - tmr.since) : 0);
+}
 function timerSave() {
-  try { localStorage.setItem(tmrKey, JSON.stringify({ task, ...tmr, train: $("pTrain").checked, last: Date.now() })); } catch { /* ignore */ }
+  try { localStorage.setItem(tmrKey, JSON.stringify({ task, ...tmr, train: $("pTrain").checked })); } catch { /* ignore */ }
 }
 function timerPaint() {
+  const ms = elapsedMs();
   if (tmr.since) timerSave();  // keeps `last` fresh: a closed page must not count as working time
-  const sec = Math.floor(elapsedMs() / 1000);
+  const sec = Math.floor(ms / 1000);
   $("pClock").textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
   $("pStart").textContent = tmr.since ? "Pause" : sec ? "Resume" : "Start";
   $("pStop").disabled = !sec;
   $("pTasks").classList.toggle("timing", !!tmr.since);
 }
 function timerToggle() {
-  if (tmr.since) { tmr = { acc: elapsedMs(), since: null }; } else { tmr = { acc: tmr.acc, since: Date.now() }; }
+  const ms = elapsedMs(), now = Date.now();
+  tmr = { acc: ms, since: tmr.since ? null : now, last: now };
   timerSave();
   timerPaint();
 }
 function timerStop() {  // close the block now (nothing waits for the server); logging it goes on in the background
   const minutes = elapsedMs() / 60000, train = $("pTrain").checked;
-  tmr = { acc: 0, since: null };
+  tmr = { acc: 0, since: null, last: Date.now() };
   $("pTrain").checked = false;  // training is per block, however short: the next block is logged again
   timerSave();
   timerPaint();
@@ -1706,6 +1934,7 @@ function switchTask(next, { keepTimer = false } = {}) {
   for (const b of $("pTasks").children) b.classList.toggle("on", b.dataset.task === task);
   queueOnly = task === "segmentation_review";
   $("qaPanel").hidden = task !== "qa";
+  $("editor").classList.toggle("qa", task === "qa");
   const tools = $("pTools"), btn = (txt, title, fn, cls = "") => {
     const b = document.createElement("button");
     Object.assign(b, { textContent: txt, title, className: `small ${cls}`.trim(), onclick: fn });
@@ -1743,15 +1972,18 @@ function insertTag(tg) {
   if (!ta) { revealSeg(s); ta = fieldEl(s.id, "text"); }  // the filter or queue hid the row
   if (!ta) return toast("That turn is not in the list: clear the filter and try again.", "err");
   ta.focus();
-  const [a, b] = [ta.selectionStart, ta.selectionEnd];
-  if (tg.wrap) {
-    const inner = ta.value.slice(a, b).replace(/[()]/g, "");
-    ta.setRangeText(`(${tg.wrap} ${inner})`, a, b, "end");
-    if (!inner) ta.setSelectionRange(a + 3, a + 3);  // the cursor goes inside, ready to type
-  } else {
-    ta.setRangeText(`(${tg.id})`, a, b, "end");
+  const old = ta.value, to = (tg.wrap ? wrapTag : bareTag)(old, ta.selectionStart, ta.selectionEnd, tg.id);
+  // Typed in place of what differs, so that the browser's own Undo in the box (Ctrl+Z) takes the tag back too.
+  let i = 0, j = 0;
+  while (i < old.length && old[i] === to.text[i]) i++;
+  while (j < Math.min(old.length, to.text.length) - i && old.at(-1 - j) === to.text.at(-1 - j)) j++;
+  ta.setSelectionRange(i, old.length - j);
+  const put = to.text.slice(i, to.text.length - j);
+  if (!document.execCommand(put ? "insertText" : "delete", false, put) || ta.value !== to.text) {
+    ta.value = to.text;
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
   }
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  ta.setSelectionRange(to.a, to.b);
 }
 document.addEventListener("keydown", (e) => {
   if (!PILOT || !e.altKey || e.metaKey || e.ctrlKey || !["KeyF", "KeyB"].includes(e.code)) return;
@@ -1761,8 +1993,12 @@ document.addEventListener("keydown", (e) => {
 
 // Save now and wait until it is on disk (QA must look at what is saved). True only if everything is saved.
 async function flushSave() {
-  for (let i = 0; i < 40 && (dirty || saving) && !conflict; i++) {
-    await save();
+  for (let i = 0; i < 100 && (dirty || saving) && !conflict; i++) {
+    if (!saving) {
+      const before = fails;
+      await save();
+      if (fails > before || notices.has("save")) break;   // it said why, and goes on trying by itself
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
   return !dirty && !saving && !conflict;
@@ -1800,8 +2036,8 @@ async function runQa() {
     b.innerHTML = "<b></b> <i></i> <span></span>";
     b.querySelector("b").textContent = i.level;
     b.querySelector("i").textContent = i.code;
-    b.querySelector("span").textContent = i.message;
     const seg = segById(i.segment);
+    b.querySelector("span").textContent = (seg ? `${fmt(seg.start)} ${trackOf(seg.device).speaker}: ` : "") + i.message;
     b.disabled = !seg;
     b.onclick = () => { filter = null; queueOnly = false; renderList(); select(seg.id); stopAt = null; seek(seg.start); fieldEl(seg.id, "text")?.focus(); };
     return b;

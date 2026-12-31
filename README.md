@@ -3,7 +3,8 @@
 A browser page for annotating multi-speaker recordings: a playable waveform per speaker, speech segments you
 can drag, and for each segment the text (漢字, よみがな, romaji), the pitch accent, an emotion and optional
 ratings. It also has a pilot mode with three annotation tasks for the HAI001 pilot. Everything runs on your
-own laptop; nothing is uploaded.
+own laptop and nothing is uploaded; or one computer of the lab serves it to several annotators, each with their own
+account ([shared server](#shared-server-several-annotators-accounts), [how to set it up](docs/server.md)).
 
 It works on the sessions made by the recorder,
 [human-ai-lab/multitalker-recorder](https://github.com/human-ai-lab/multitalker-recorder)
@@ -17,7 +18,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m tools.annotate ../multitalker-recorder/recordings/<session>
 ```
 
-Python 3 (developed with 3.14). No certificate, no iPads and no recording server are needed.
+Python 3.11 or newer. No certificate, no iPads and no recording server are needed. To get the exact versions the tests were run with
+(Python 3.12 or newer), add `-c constraints.txt` to the `pip install`.
 
 Optional: `ffmpeg` (`brew install ffmpeg`) lets the page make a quickly seekable copy of a session's face video.
 
@@ -113,7 +115,10 @@ still the automatic draft.
 1. **Auto-segment** marks the speech in every track that has no segments yet. It uses `aligned/utterances.tsv`
    if you ran `tools.utterances`, else `aligned/draft.rttm`, else the pauses in each track. For several
    speakers, run `tools.align` and `tools.draft_rttm` first: pauses alone cannot tell a speaker from the
-   neighbour's voice in their microphone.
+   neighbour's voice in their microphone. Once every speaker has segments, the button asks before it makes all of them
+   again. The room mics (`center`, `lav`) hear everybody, so they get segments only when there is no speaker track, or
+   when one of the two files names them. A `lav` receiver is one track here, whatever its number of channels: the
+   transcript of such a recording does not say who spoke.
 2. Fix the segments on the waveform: drag an edge to move it, drag on empty space to add one, and use
    **Split**, **Merge ↓** and **Delete** in the list. **Undo** takes back any of these.
 3. Type. **Enter** goes to the next segment and plays it, **Esc** pauses or replays the current one. The
@@ -144,7 +149,9 @@ same speech stays on both (and is transcribed twice). There nobody is alone eith
 The voiceprint is taken from stretches that are both a segment of that speaker's own track and the loudest mic; nothing tells speech from other
 loud sound there, so a cough or a clap that the pause detector made a segment of can end up in it.
 
-With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone.
+With several devices, clicking a segment plays that speaker's own microphone; **Mix** plays everyone. A track whose WAV cannot be read is
+left out with a message, and the others open as usual; so are the taps, the markers or the face videos when their file is damaged. A recording
+whose `session.json` cannot be read stays in the list and is marked there.
 
 ### Emotions
 
@@ -199,8 +206,14 @@ Everything is saved as you type, in `aligned/` if the session is aligned and in 
   empty; `confused` and `drowsy` are `1` when switched on, otherwise empty.
 - `transcript.json`: the same segments, which the page loads again next time.
 
+`speaker` is the participant's ID as the recorder has it, or the device's name if none was typed in; the recorder's AI voice is `AI` (any
+further one has its device's name in capitals). The tables have no quoting: a tab or a line break inside a text is written as a space.
+
+On a [shared server](#shared-server-several-annotators-accounts) the files are `transcript_<code>.json` and `.tsv`, one pair per annotator. The two kinds
+do not know about each other: to go on with a local `transcript.json` as annotator `r1` on the server, copy it to `transcript_r1.json` before they open the recording.
+
 Align a session before you transcribe it. A transcript made on the unaligned tracks stays in the session
-folder and is not moved onto the aligned timeline.
+folder and is not moved onto the aligned timeline; the page says that it is there.
 
 **Your work is protected:**
 
@@ -213,7 +226,20 @@ folder and is not moved onto the aligned timeline.
 - *Backups.* Before each save the previous readable `transcript.json` is kept as `transcript.json.bak1` (the three
   newest: `.bak1` .. `.bak3`). Restore with `python -m tools.annotate --recover <session folder>`: the unreadable
   file is moved aside to `transcript.json.corrupt-<time>` (never deleted) and the newest readable backup is put in
-  its place. In pilot mode the same applies to `work_<annotator>.json` (add `--pilot`, `--pilot-id`, `--annotator`).
+  its place.
+- *Earlier versions.* The three backups are only the last seconds of typing. A state is also kept about every 20 minutes of work, and one before
+  any save that drops many segments or texts at once, in `.history/` next to the transcript (the newest 48, then one a day for 120 days):
+
+  ```bash
+  .venv/bin/python -m tools.annotate --versions <session folder>            # list them
+  .venv/bin/python -m tools.annotate --restore <version> <session folder>   # go back to one; the present state is kept as a version too
+  ```
+
+  For a shared server's `transcript_<code>.json` add `--annotator <code>` to `--recover`, `--versions` and `--restore`; for the pilot's
+  `work_<annotator>.json` add `--pilot`, `--pilot-id` and `--annotator` (and `--second`). Reload the page afterwards.
+- *Nothing typed is lost.* A page that cannot save says so and why, keeps what was typed and goes on trying: when the server or the network is away,
+  when the sign-in has ended (sign in again in another tab and come back), or when the disk is full. If the recording was changed in another window
+  meanwhile, **Download what is on this page** saves this window's text as a table before you reload.
 - *Retries.* `transcript.tsv` is written first and `transcript.json` last; the JSON's revision is the commit. If a
   save fails half way, the page's retry is accepted. A retry of a save that did go through (its answer was lost) is
   recognised and is not reported as "changed in another window".
@@ -233,13 +259,16 @@ To see the drafted よみ and romaji for a sentence without opening the page:
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest
+npm install --no-save playwright && npx playwright install chromium   # once, for the tests in a real browser (optional, needs node)
 ```
 
 All fixtures are synthetic (tiny generated WAVs and hand-written JSON). Pilot tests use a stand-in with the logic of
 HAI001's `corpus.overlap`; a few tests also run against the real `../HAI001-dataset` and against the recorder
 (`../multitalker-recorder`, or `RECORDER_REPO=...`) when they are checked out, and are skipped otherwise.
-The recorder tests check that the files copied here (`emotions.js`, `draft_rttm.py`, `utterances.py`) are identical to
-the recorder's and that the recorder still writes what this tool reads.
+The recorder tests check that the files copied here (`emotions.js`, `app.css`, `draft_rttm.py`, `utterances.py`) are identical to
+the recorder's, that the recorder still writes what this tool reads, and that its scheduler still signs people in the way this server expects.
+The browser tests (`tests/browser.js`) edit, save, sign out and in, and run the pilot's tasks in Chromium; without node and Playwright they are skipped.
+On GitHub every push is tested with the recorder next to it (`.github/workflows/tests.yml`).
 
 ## Pilot mode (three tasks, for the HAI001 pilot)
 
@@ -271,7 +300,8 @@ opened or saved while it runs.
 - **Segmentation review**: the page starts on the *flagged queue*: turns that contain a VAD segment flagged
   `crosstalk_suspect`. Fix the edges, delete false speech, add missed speech, then **✓ Reviewed, next** (`R`).
 - **Transcription**: one text line per turn, starting from `draft.json`. **(F …)**, **(B …)** (Alt+F / Alt+B wrap the
-  selection), **(LAUGH)**, **(NOISE)** and **(?)** insert the tags `corpus.text` knows.
+  selection), **(LAUGH)**, **(NOISE)** and **(?)** insert the tags `corpus.text` knows. Pressed again inside its own tag, the button takes the
+  tag off; inside the other one it changes it (tags do not nest there). Ctrl+Z works on them.
   Draft text nobody has checked shows **⚠ ASR text: check** and does not count as transcribed (on the page, in the session list or in
   the progress report). Correcting the text clears it; if the draft is right as it is, press **✓ Text checked, next** (`R`) or click the
   badge. The mark is kept in the work file only, never exported; in a work file from before it existed, all text counts.
@@ -284,8 +314,8 @@ opened or saved while it runs.
   their role from that annotator's own work file when they log a block; one that stays empty is named by the report: fill it in by hand.
   Restart every annotator server on the folder with this version before logging: an older one does not lock the file.
   A block the server did not accept (offline, slow) is kept in the browser and sent again at the next stop or reload;
-  a resent block is never written twice.
-- Yomigana, pitch, romaji and emotions are hidden and not exported (HAI001's emotion is a self-report).
+  a resent block is never written twice. Time during which the computer slept is not counted.
+- Yomigana, pitch, romaji and emotions are hidden and not exported: none of the three tasks asks for them.
 
 Each annotator has their own working file (`PILOT/P1/work_r1.json`), so a second annotator never sees the first one's
 work. Every save rewrites `final.json` (or `final_b.json` with `--second`) as session JSON. Default mode (no `--pilot`)
@@ -342,11 +372,14 @@ Known limits: `segments` in `final.json` are the turns. A HAI001 `corpus` that d
 [HAI001-dataset#5](https://github.com/human-ai-lab/HAI001-dataset/pull/5)) recomputes overlap from the turns' edges: its
 `corpus validate` reports `overlap_flag_mismatch` warnings on a turn whose pause holds another speaker's speech, and its
 overlap statistics, VAD recall and agreement count the gaps inside a turn as speech. QA on the page checks the flags
-against `speech` and does not show them, with either corpus version. `language` is always `ja` with no spans.
+against `speech` and does not show them, with either corpus version. `language` is always `ja`, also for a turn that is all English.
 
 ## Shared server (several annotators, accounts)
 
 Without `--serve` the page is for one person on this machine (127.0.0.1, no login) and nothing below applies.
+**[docs/server.md](docs/server.md) is the step-by-step guide**: installing, accounts, HTTPS with Caddy or nginx, running it as a service,
+and what to do when something goes wrong. This section says what the parts do.
+
 With `--serve` one process serves the whole `recordings/` folder to several annotators. Every request must come from a
 signed-in user; each annotator's work is kept apart; and a recording is opened only by the people it is assigned to
 and never by anyone who **spoke in it** (the recorder's `schedule.participants`, or any device's `speaker_id`; HAI001's rule:
@@ -365,16 +398,19 @@ you see every recording you did not speak in.
 **Email and password accounts** (`--auth accounts`, a real login; `dev:` is only for trying it):
 
 ```bash
-python -m tools.accounts add chie@example.org --name Chie --code r1 [--role admin] [--id <scheduler user id>]
+python -m tools.accounts add chie@example.org --name Chie --code r1 [--role admin] [--id <scheduler user id>] [--also ABC]
 #   Temporary password (shown once; they must change it at first sign-in): xxxx
-python -m tools.accounts list | passwd EMAIL | remove EMAIL      # --state DIR for another state folder (default ./.annotator)
+python -m tools.accounts edit EMAIL [--name ...] [--role ...] [--id ...] [--also ...]     # anything but the code, which is in file names
+python -m tools.accounts list | passwd EMAIL | remove EMAIL | recover      # --state DIR for another state folder (default ./.annotator)
 .venv/bin/python -m tools.annotate ../multitalker-recorder/recordings --serve --auth accounts \
-    --assignments assignments.json --public-url https://annotate.lab.example --behind-proxy --host 0.0.0.0
+    --assignments assignments.json --public-url https://annotate.lab.example --behind-proxy
 ```
 
 - Passwords are kept only as scrypt hashes in `.annotator/accounts.json` (mode 600, git-ignored); at least 10 characters. A temporary password only lets the
   person change it. The account's `id` is what `session.json` calls the speaker (default: the code), so the conflict-of-interest rule can match them.
-- Sessions last 12 hours and end when the server restarts; repeated wrong passwords are slowed down; a wrong password and an unknown email look the same.
+  One person can have several ids there: the scheduler's user id in a scheduled recording, three typed letters in one started by hand. Give the others with `--also`.
+- Sessions last 12 hours and end when the server restarts; a new password ends the person's other sessions; repeated wrong passwords are slowed down; a wrong
+  password and an unknown email look the same. Accounts can be changed while the server runs.
 - **Forgotten password.** With SMTP settings and `--public-url`, the sign-in page offers "Forgot your password?": a single-use link valid 30 minutes is emailed to the
   account's address (it is built from `--public-url`, never from the request), the answer is the same whether or not the address has an account, and using the
   link ends the person's other sessions. Without SMTP the link is hidden and an admin runs `passwd`. The SMTP settings are never put on a command line or in the repo:
@@ -382,35 +418,49 @@ python -m tools.accounts list | passwd EMAIL | remove EMAIL      # --state DIR f
   (`{"host": ..., "port": 587, "user": ..., "password": ..., "from": ..., "security": "starttls"}`, which must be chmod 600).
 - On a network address it refuses to start without HTTPS: `--ssl-certfile/--ssl-keyfile`, or `--behind-proxy` when a reverse proxy provides it.
 
-**The scheduler** (`--auth scheduler`: sign-in, assignments, names and progress through the lab's scheduler app, multitalker-recorder PR #8).
-The scheduler side of this does not exist yet; the annotator side is built against `tools/stub_scheduler.py`, which follows the endpoints proposed
-in the comment on that PR:
+**The scheduler** (`--auth scheduler`: people sign in with their account of the lab's scheduler app, `schedule_manager/` in the recorder repo).
+The scheduler has the sign-in, but **it does not hand out assignments yet**: the `/api/annotator/...` addresses below are only proposed (in the comment on
+multitalker-recorder PR #8). Until it has them, give the assignments as a file:
+
+```bash
+python -m tools.annotate ../multitalker-recorder/recordings --serve --auth scheduler --assignments assignments.json \
+    --public-url https://annotate.lab.example --behind-proxy
+```
+
+In that file `user` is the scheduler's user id, and `users` gives each id its annotator code. On the scheduler, set `ANNOTATOR_AUTH_SECRET` to the same value as here
+and `ANNOTATOR_RETURN_URLS` to exactly `https://annotate.lab.example/auth/callback`. To try it without the real scheduler (`--sign-in-only` makes the stand-in
+behave like today's scheduler; without it, it has the proposed addresses too, and the annotator needs no `--assignments`):
 
 ```bash
 python -m tools.stub_scheduler --data stub.json --public-url http://127.0.0.1:8765 --state .annotator   # a fake scheduler; writes .annotator/scheduler.json
 python -m tools.annotate ../multitalker-recorder/recordings --serve --auth scheduler --public-url http://127.0.0.1:8765 --port 8765
 ```
 
-- **Settings** are never on a command line: `ANNOTATOR_SCHEDULE_URL`, `ANNOTATOR_API_TOKEN` (bearer, 32+), `ANNOTATOR_AUTH_SECRET` (signs the sign-in token, 32+, a different value), or `.annotator/scheduler.json` (chmod 600). `https` only (http for localhost).
+- **Settings** are never on a command line: `ANNOTATOR_SCHEDULE_URL`, `ANNOTATOR_AUTH_SECRET` (signs the sign-in token, 32+ characters) and, only without `--assignments`, `ANNOTATOR_API_TOKEN` (bearer, 32+, a different value), or `.annotator/scheduler.json` (chmod 600). `https` only (http for localhost).
 - **Sign-in** goes through the scheduler (Google stays there). `/auth/login` sends the browser to `{scheduler}/annotator/launch?return=<public-url>/auth/callback&state=<random>`; the scheduler returns it to
   the callback with a ≤60 s HS256 token whose `aud` is `--public-url` and whose `nonce` is that state; it is accepted once, in the browser that started it, for the roles ANNOTATOR and ADMIN only.
+  The person comes back to the recording they had asked for.
 - **Assignments and names** come from `GET /api/annotator/assignments` and `/api/annotator/users?ids=`, refreshed every minute in the background. An assignment's `sessionId` is matched to the recording whose `session.json` has
   that `schedule.sessionId`. The last good answer is kept on disk, so an outage or a bad answer never empties the page. The same visibility and conflict-of-interest rules apply.
 - **Progress** (status, segments, those with text, pilot minutes, revision) is recorded in `.annotator/progress.json` for every login backend, and with a scheduler it is POSTed to
   `/api/annotator/assignments/{id}/progress` (newest state wins; retried every minute; a refusal is kept and retried only after new work). Never any text. The editor's **Mark done** button sets the status.
-- **Progress report** (admins): `/annotate/report` lists every assignment with status, done/total, minutes, overdue and whether the scheduler has been told.
+- **Progress report** (admins): `/annotate/report` lists every assignment with status, done/total, minutes, last work, overdue and whether the scheduler has been told. An
+  orange box on top names what in the setup cannot work: an assignment to somebody who spoke in the recording or has no account, a recording that does not exist, a missing
+  `vad.json`, an assignments file with a mistake. The same lines are printed when the server starts.
 
-**Assignments file** (`--assignments`; the offline stand-in for the scheduler's assignment API):
+**Assignments file** (`--assignments`; in place of the scheduler's assignment API):
 
 ```json
 {"show_names": "admin",
- "users": {"cm3x9k2a0000": {"name": "Chie", "code": "r1"}},
+ "users": {"cm3x9k2a0000": {"name": "Chie", "code": "r1", "also": ["CHI"]}},
  "assignments": [
    {"id": "a1", "session": "20261221_070000_Blue_02_x", "user": "cm3x9k2a0000", "role": "primary", "pilot_id": "P1", "due": "2026-12-31"},
    {"id": "a2", "session": "20261221_070000_Blue_02_x", "user": "u-other", "role": "second", "pilot_id": "P1"}]}
 ```
 
-- `code` is the annotator id in file names and `timelog.csv` (`r1`, `r2`; letters, digits, `-`, `_`, at most 32). It defaults to the user id.
+- `code` is the annotator id in file names and `timelog.csv` (`r1`, `r2`; letters, digits, `-`, `_`, at most 32). It defaults to the user id. `also`: as for an account, above.
+- `user` is the person's id or code. With `--auth accounts`, `users` can be left out: the accounts have the codes and names. Every assignment needs an `id` of its own; `due` is written `2026-12-31`.
+- The file is read again when it changes, without a restart. If the new version has a mistake, the last good one stays in use and the progress report says what is wrong.
 - With assignments (an `--assignments` file, or the scheduler), an annotator sees only their own recordings; an admin sees all. A recording that is not yours answers 404. This holds while the list is empty too: no assignments yet, or a scheduler that has not answered and has nothing cached, opens nothing. Without `--assignments` and without the scheduler (the offline trial), every recording the user did not speak in is open.
 - Every write (save, time log, Mark done) carries the annotator the page was opened as. If the browser has since signed in as someone else (in another tab), the server refuses with 409 and writes nothing, so work never lands in the next person's file.
 - An assignment with `pilot_id` is pilot mode for that user (`--pilot DIR` is then required): `PILOT/<id>/work_<code>.json`,
@@ -420,9 +470,11 @@ python -m tools.annotate ../multitalker-recorder/recordings --serve --auth sched
   The `speaker` column keeps the speaker **id**; real names are never written to files.
 - `show_names`: who sees participants' real names on the page: `"admin"` (default) or `"all"`; everyone else sees the device label.
 
-**Network use.** Put it behind TLS (a reverse proxy such as Caddy or nginx) and bind a LAN address with `--host`. Writes need a JSON body and,
-when the browser sends an `Origin`, one that matches the host (so a page on another site cannot save into your session). Browsers: Chrome,
-Edge or Firefox are the ones to use; check audio playback on Safari before relying on it.
+**Network use.** Put a reverse proxy with HTTPS (Caddy, nginx) in front of it, on the same machine: then the server itself needs no `--host` and nobody can go around the
+proxy. `--proxy-ip` names a proxy on another machine; only its word about who is asking is believed. `--public-url` is the address people open: a host name of its own, no path.
+Writes need a JSON body and, when the browser sends an `Origin`, one that is this address (so a page on another site cannot save into your session). A request over 64 MB is
+refused (64 KB on the sign-in page). `/healthz` answers without a login, for a monitor. Browsers: Chrome, Edge or Firefox are the ones to use; check audio playback on Safari
+before relying on it.
 
 ## Project layout
 
@@ -433,7 +485,7 @@ tools/pilot.py        pilot mode (segmentation review, transcription, QA, timer)
 tools/asr_draft.py    ASR first draft for pilot mode and for the default page (faster-whisper, sherox, or Haas with per-speaker focus)
 tools/draft_rttm.py   copy of the recorder's draft speech regions (used by Auto-segment)
 tools/utterances.py   copy of the recorder's utterance builder (used by Auto-segment)
-tools/fsio.py         atomic writes, backups, unreadable-vs-new, --recover
+tools/fsio.py         atomic writes, backups, earlier versions, unreadable-vs-new, --recover
 tools/common.py       session.json loader, where the recorder checkout is
 tools/serve.py        shared server rules: assignments, who may open what, per-annotator workspaces
 tools/auth.py         shared server login gate, the dev bypass, and the cross-site write check
@@ -445,9 +497,10 @@ tools/jwtlite.py      HS256 sign-in tokens (stdlib only)
 tools/stub_scheduler.py  a fake scheduler for trying and testing the above
 tools/mailer.py       SMTP settings (env or .annotator/smtp.json) and the one mail it sends
 tools/schedule_meta.py  the recorder scheduler's `schedule` block in session.json; who spoke in a recording
-tests/                pytest suite (synthetic fixtures; recorder and HAI001 checks skip when absent)
-static/               annotate.html / .js / .css; emotions.js and app.css are copies of the recorder's
-docs/                 screenshots used in this README
+tests/                pytest suite (synthetic fixtures; recorder, HAI001 and browser checks skip when absent)
+static/               annotate.html / .js / .css, tags.js (the pilot's tag buttons); emotions.js and app.css are copies of the recorder's
+docs/                 server.md: setting up the shared server; screenshots used in this README
+constraints.txt       the exact package versions the tests were run with
 ```
 
 ## Tips

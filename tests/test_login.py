@@ -113,6 +113,16 @@ def test_a_wrong_password_and_an_unknown_email_look_the_same(tmp_path, acc):
     assert "set-cookie" not in a.headers
 
 
+def test_the_sign_in_form_takes_no_body_without_an_end(tmp_path, acc):
+    """Anybody who can reach the server can send it something there."""
+    c, _, _ = world(tmp_path, acc)
+    body, h = json.dumps({"email": "chie@example.org", "password": PW}).encode(), {"content-type": "application/json"}
+    post = lambda content, **more: c.post("/auth/login", headers={**h, **more}, content=content).status_code
+    assert post(iter([body])) == 411                                             # chunked: it does not say how long it is
+    assert post(body, **{"content-length": str(A.MAX_PUBLIC_BODY + 1)}) == 413
+    assert post(body) == 200
+
+
 def test_repeated_failures_are_slowed_down_even_with_the_right_password(tmp_path, acc):
     c, _, _ = world(tmp_path, acc)
     for _ in range(5):
@@ -270,3 +280,93 @@ def test_smtp_json_must_be_private_and_complete(tmp_path):
     f.write_text(json.dumps({"host": "mail.example.org"}))
     with pytest.raises(SystemExit, match="host and from"):
         mailer.load(tmp_path, {})
+
+
+# ---------------- a new password ends the sessions of the old one ----------------
+def browsers(tmp_path, acc, n=2):
+    c, auth, _ = world(tmp_path, acc)
+    out = [c] + [TestClient(c.app, follow_redirects=False) for _ in range(n - 1)]
+    for b in out:
+        assert sign_in(b).status_code == 200
+    return out
+
+
+def test_changing_the_password_signs_out_every_other_browser(tmp_path, acc):
+    here, elsewhere = browsers(tmp_path, acc)
+    assert here.post("/auth/password", json={"current": PW, "new": "a-brand-new-pass"}).status_code == 200
+    assert here.get("/api/annotate/sessions").status_code == 200
+    assert elsewhere.get("/api/annotate/sessions").status_code == 401
+
+
+def test_a_reset_on_the_command_line_signs_out_everywhere(tmp_path, acc):
+    a, b = browsers(tmp_path, acc)
+    AC.main(["--state", str(acc.path.parent), "passwd", "chie@example.org"])          # another process: this one only has the file
+    assert [x.get("/api/annotate/sessions").status_code for x in (a, b)] == [401, 401]
+
+
+def test_guessing_the_current_password_is_slowed_down_too(tmp_path, acc):
+    c, _, _ = world(tmp_path, acc)
+    sign_in(c)
+    change = lambda cur: c.post("/auth/password", json={"current": cur, "new": "a-brand-new-pass"}).status_code
+    assert [change(f"guess number {i}") for i in range(5)] == [403] * 5
+    assert change(PW) == 429
+
+
+# ---------------- the cookie ----------------
+@pytest.mark.parametrize("base, headers, secure", [
+    ("http://127.0.0.1:8765", {}, False),                                            # trying it on one's own machine
+    ("https://annotate.example", {}, True),
+    ("http://127.0.0.1:8765", {"x-forwarded-proto": "https"}, True),
+    ("http://127.0.0.1:8765", {"origin": "https://annotate.example"}, True),         # a proxy that says nothing at all
+    ("http://annotate.example", {}, True),                                           # ... but keeps the Host
+])
+def test_the_cookie_is_secure_whenever_the_browser_is_on_https(tmp_path, acc, base, headers, secure):
+    make_session(tmp_path / "rec", "S1")
+    auth = AccountsAuth(acc, None, "https://annotate.example")
+    c = TestClient(annotate.make_serve_app(tmp_path / "rec", Serve(auth, Directory()), public_url="https://annotate.example"), base_url=base)
+    r = c.post("/auth/login", json={"email": "chie@example.org", "password": PW}, headers=headers)
+    assert r.status_code == 200 and ("Secure" in r.headers["set-cookie"]) is secure
+
+
+# ---------------- damaged accounts ----------------
+def test_damaged_accounts_are_a_server_problem_and_no_reason_to_tell_everybody_where_they_are(tmp_path, acc, caplog):
+    c, _, _ = world(tmp_path, acc)
+    sign_in(c)
+    acc.path.write_text('{"users": {"chie@example.org": {"id": "r1"}}}')
+    for r in (c.get("/api/annotate/sessions"), sign_in(c), c.get("/annotate"), c.post("/auth/reset", json={"token": "x", "new": "my new passphrase"})):
+        assert r.status_code == 503 and "accounts.json" not in r.text and str(tmp_path) not in r.text
+    assert "accounts.json" in caplog.text                                            # the admin finds it in the log
+    with pytest.raises(SystemExit, match="cannot be read"):
+        AC.main(["--state", str(acc.path.parent), "add", "x@example.org", "--code", "r7"])
+    assert "r7" not in acc.path.read_text()                                          # and no command starts a new, empty file
+    AC.main(["--state", str(acc.path.parent), "recover"])
+    assert [u["code"] for u in acc.users()] == ["r1"] and stat.S_IMODE(acc.path.stat().st_mode) == 0o600      # the state before the last change
+    assert len(list(acc.path.parent.glob("accounts.json.corrupt-*"))) == 1
+
+
+# ---------------- changing accounts ----------------
+def test_an_account_can_be_changed_but_not_into_somebody_else(tmp_path, acc, capsys):
+    state = ["--state", str(acc.path.parent)]
+    AC.main([*state, "edit", "chie@example.org", "--id", "cm3chie", "--also", "CHI,cm3old", "--name", "Chie M", "--role", "admin"])
+    u = acc.get("chie@example.org")
+    assert (u["id"], u["also"], u["name"], u["role"], u["code"]) == ("cm3chie", ["CHI", "cm3old"], "Chie M", "admin", "r1")
+    assert acc.verify("chie@example.org", PW)                                         # the password is not touched
+    AC.main([*state, "edit", "chie@example.org", "--also", ""])
+    assert acc.get("chie@example.org")["also"] == []
+    for args in (["edit", "chie@example.org", "--id", "BOSS"], ["edit", "nobody@example.org", "--name", "X"], ["edit", "chie@example.org", "--also", "../x"],
+                 ["add", "new@example.org", "--code", "R1"], ["add", "new@example.org", "--code", "r8", "--id", "boss"]):
+        with pytest.raises(SystemExit):
+            AC.main([*state, *args])
+    assert len(acc.users()) == 2
+
+
+def test_two_programs_change_the_accounts_at_the_same_time(tmp_path, acc):
+    """The server (a new password) and the command line (a new account): neither may undo the other."""
+    import subprocess
+    import sys
+    code = ("import sys; from pathlib import Path; from tools.accounts import Accounts\n"
+            "a = Accounts(Path(sys.argv[1]), scrypt_n=16)\n"
+            "for i in range(12): a.add(f'p{sys.argv[2]}x{i}@example.org', '', f'p{sys.argv[2]}x{i}', password='correct horse battery')\n")
+    runs = [subprocess.Popen([sys.executable, "-c", code, str(acc.path), str(n)], cwd=AC.__file__.rsplit("tools", 1)[0]) for n in range(3)]
+    assert [r.wait(timeout=60) for r in runs] == [0, 0, 0]
+    assert len(acc.users()) == 2 + 36

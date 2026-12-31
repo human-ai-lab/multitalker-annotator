@@ -17,7 +17,7 @@ from tools.utterances import read_rttm
 
 
 def rttm(rows):
-    return "".join(f"SPEAKER s 1 {a} {b - a:.3f} <NA> <NA> {spk} <NA> <NA>\n" for spk, a, b in rows)
+    return "".join(f"SPEAKER s 1 {a} {b - a:.3f} <NA> <NA> {spk} <NA> <NA>\n" for spk, a, b in rows) or "\n"   # as draft_rttm when nobody spoke
 
 
 # spk1 talks 1-6 alone and 10-12 over spk2's 11-13; spk2 is alone at 8-9: the same shape as test_asr_draft.SEGS
@@ -49,6 +49,18 @@ def meta_of(sdir):
 
 def drafted(sdir, base):
     return annotate.draft(sdir, meta_of(sdir), "aligned", base, ["spk1", "spk2"])
+
+
+def test_what_is_wrong_with_the_recorders_table_is_said_before_any_work(tmp_path, monkeypatch, capsys):
+    FakeHaas(monkeypatch)
+    sdir, base = make_default(tmp_path)
+    (base / "draft.rttm").write_text("")
+    with pytest.raises(SystemExit, match="draft.rttm cannot be read"):
+        run(monkeypatch, sdir, "--engine", "haas")
+    (base / "draft.rttm").write_text(rttm([("XYZ", 1, 6)]))
+    with pytest.raises(SystemExit, match="No speech"):
+        run(monkeypatch, sdir, "--engine", "haas")
+    assert "XYZ (1 segments)" in capsys.readouterr().out
 
 
 def test_the_text_is_for_the_segments_the_page_will_draft_and_comes_back_with_them(tmp_path, monkeypatch):

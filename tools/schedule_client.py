@@ -8,14 +8,18 @@ never transcript text.
     POST /api/annotator/assignments/{id}/progress   {status, segments, done, minutes, rev}   -> {"ok": true}
     GET  {url}/annotator/launch?return=&state=      the sign-in hand-off (tools.login.SchedulerAuth)
 
+Only the last one exists in the scheduler so far (recorder repo, schedule_manager/src/lib/annotator.ts). Until the others do,
+run `--auth scheduler --assignments FILE`: people sign in through the scheduler, and who annotates what comes from the file.
+
 Settings come from environment variables or <state>/scheduler.json (chmod 600), never a command line:
-  ANNOTATOR_SCHEDULE_URL, ANNOTATOR_API_TOKEN (bearer, >= 32), ANNOTATOR_AUTH_SECRET (signs the sign-in token, >= 32,
-  and different from the API token).
+  ANNOTATOR_SCHEDULE_URL, ANNOTATOR_API_TOKEN (bearer, >= 32; not needed with --assignments), ANNOTATOR_AUTH_SECRET
+  (signs the sign-in token, >= 32, and different from the API token).
 The pattern is the recorder's schedule.py: https (or loopback) only, no redirects (never forward the bearer token), short
 timeouts, the last good answer cached on disk so a lost connection does not stop the work.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -29,7 +33,8 @@ from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from tools import fsio
-from tools.serve import Directory
+from tools.common import load_session
+from tools.serve import DATE_RE, Directory
 
 log = logging.getLogger(__name__)
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
@@ -52,7 +57,7 @@ class Settings:
         return f"Settings({self.url})"
 
 
-def load_settings(state: Path, environ=os.environ) -> Settings | None:
+def load_settings(state: Path, environ=os.environ, need_token: bool = True) -> Settings | None:
     raw = {}
     if environ.get("ANNOTATOR_SCHEDULE_URL"):
         raw = {"url": environ.get("ANNOTATOR_SCHEDULE_URL"), "token": environ.get("ANNOTATOR_API_TOKEN", ""), "secret": environ.get("ANNOTATOR_AUTH_SECRET", "")}
@@ -70,12 +75,15 @@ def load_settings(state: Path, environ=os.environ) -> Settings | None:
     u = urlsplit(url)
     if not (u.hostname and (u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK))):
         raise SystemExit("The scheduler URL must be https (http only for localhost).")
-    if len(token) < 32 or len(secret) < 32 or token == secret:
-        raise SystemExit("The scheduler's API token and sign-in secret must each be 32+ characters, and different from each other.")
+    if len(secret) < 32 or (need_token and len(token) < 32) or token == secret:
+        raise SystemExit("The scheduler's API token and sign-in secret must each be 32+ characters, and different from each other." if need_token
+                         else "The scheduler's sign-in secret must be 32+ characters, and different from the API token.")
     return Settings(url, token, secret)
 
 
 def urllib_transport(settings: Settings):
+    """(status, answer) of one call. OSError: the scheduler was not reached. An answer that is not a JSON object (a proxy's
+    error page, a sign-in page) counts as 502, whatever status it came with: it is not the scheduler's word."""
     opener = build_opener(NoRedirect())
 
     def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -83,9 +91,15 @@ def urllib_transport(settings: Settings):
                       headers={"Authorization": "Bearer " + settings.token, "Content-Type": "application/json"})
         try:
             with opener.open(req, timeout=6) as r:
-                return r.status, json.load(r)
+                doc = json.load(r)
+                return (r.status, doc) if isinstance(doc, dict) else (502, {})
         except HTTPError as e:
+            e.close()
             return e.code, {}
+        except ValueError:
+            return 502, {}
+        except http.client.HTTPException as e:   # cut off half way, or not HTTP at all: not an OSError by itself
+            raise OSError(f"{type(e).__name__}: {e}") from e
     return call
 
 
@@ -97,6 +111,8 @@ class Client:
 
     def assignments(self) -> list[dict]:
         status, doc = self.transport("GET", "/api/annotator/assignments", None)
+        if status == 404:
+            raise OSError("this scheduler does not hand out assignments yet (HTTP 404): start with --assignments FILE")
         if status != 200 or not isinstance(doc.get("assignments"), list):
             raise OSError(f"assignments: HTTP {status}")
         return [a for a in doc["assignments"] if isinstance(a, dict)]
@@ -125,7 +141,7 @@ def to_local(a: dict, folders: dict[str, str]) -> dict | None:
         return None
     return {"id": str(a["id"]), "session": folder, "user": str(a["userId"]), "role": role,
             **({"pilot_id": str(a["pilotId"])} if a.get("pilotId") else {}),
-            **({"due": str(a["dueAt"])[:10]} if a.get("dueAt") else {}), **({"tasks": a["tasks"]} if a.get("tasks") else {})}
+            **({"due": str(a["dueAt"])[:10]} if DATE_RE.match(str(a.get("dueAt") or "")) else {}), **({"tasks": a["tasks"]} if a.get("tasks") else {})}
 
 
 class SchedulerDirectory(Directory):
@@ -159,10 +175,10 @@ class SchedulerDirectory(Directory):
         folders, people = {}, set()
         for sdir in sorted(self.rec.iterdir()) if self.rec.is_dir() else []:
             try:
-                meta = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+                meta = load_session(sdir)
             except (OSError, ValueError):
                 continue
-            sch = meta.get("schedule")
+            sch = meta.get("schedule") if isinstance(meta, dict) else None
             if isinstance(sch, dict) and sch.get("sessionId"):
                 folders[str(sch["sessionId"])] = sdir.name
                 people |= {str(p) for p in sch.get("participants") or []}
@@ -186,7 +202,7 @@ class SchedulerDirectory(Directory):
             except OSError as e:
                 log.warning("could not write %s: %s", self.cache, e)
             return True
-        except (OSError, ValueError, SystemExit) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit) as e:   # the last three: an answer of another shape
             self.error = str(e) or type(e).__name__
             log.warning("scheduler refresh failed, keeping the last answer: %s", self.error)
             return False

@@ -1,7 +1,9 @@
 """`--auth accounts`: the email + password login of the shared server (accounts: tools.accounts; mail: tools.mailer).
 
 Sessions live in this process (a restart signs everyone out) as random tokens; the cookie is HttpOnly, SameSite=Lax and
-Secure over HTTPS, and lasts 12 hours. A failed sign-in is answered the same whether or not the email exists, and
+Secure over HTTPS, and lasts 12 hours. A session is good for the password it was started with: changing or resetting the
+password (on the page, by the emailed link, or with `python -m tools.accounts passwd`) signs out every other browser.
+A failed sign-in is answered the same whether or not the email exists, and
 repeated failures are slowed down. "Forgot password" mails a single-use link (30 minutes) built from the configured
 --public-url, never from the request's Host header, and always answers the same whether or not the email is registered.
 Signing in with a temporary password (a new account, or an admin's reset) only lets the person change it.
@@ -9,50 +11,55 @@ Signing in with a temporary password (a new account, or an admin's reset) only l
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
+from urllib.parse import unquote
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from tools import mailer
+from tools import fsio, mailer
 from tools.accounts import Accounts, RESET_TTL, _token_hash
-from tools.auth import User
+from tools.auth import CODE_RE, User, origin_of
 
 log = logging.getLogger(__name__)
 COOKIE = "an_session"
 SESSION_TTL = 12 * 3600
 MAX_FAILS, FAIL_WINDOW = 5, 600
+MAX_TRACKED = 5000   # names and addresses the throttle remembers; more only come from somebody trying them out
 STATIC = Path(__file__).parent.parent / "static"
 
 
 class CookieSessions:
     """Random session tokens kept in this process (a restart signs everyone out), sent as an HttpOnly cookie."""
+    public_url = ""
 
     def __init__(self):
         self._sessions: dict[str, dict] = {}
         self._lock = threading.Lock()
 
-    def _who(self, request: Request) -> str | None:
+    def _session(self, request: Request) -> dict | None:
+        """This browser's session, {who, exp, mark}, or None."""
         tok = request.cookies.get(COOKIE)
         if not tok:
             return None
-        key = _token_hash(tok)
         with self._lock:
-            s = self._sessions.get(key)
-            if s and s["exp"] < time.time():
-                self._sessions.pop(key, None)
-                s = None
-        return s["who"] if s else None
+            s = self._sessions.get(_token_hash(tok))
+        return s if s and s["exp"] >= time.time() else None
 
-    def _start(self, who: str) -> str:
-        tok = secrets.token_urlsafe(32)
+    def _start(self, who: str, mark: str = "") -> str:
+        """A new session. `mark`: what it depends on besides the person (the password's fingerprint)."""
+        tok, now = secrets.token_urlsafe(32), time.time()
         with self._lock:
-            self._sessions[_token_hash(tok)] = {"who": who, "exp": time.time() + SESSION_TTL}
+            for k in [k for k, s in self._sessions.items() if s["exp"] < now]:
+                del self._sessions[k]
+            self._sessions[_token_hash(tok)] = {"who": who, "exp": now + SESSION_TTL, "mark": mark}
         return tok
 
     def _end(self, request: Request) -> None:
@@ -66,13 +73,24 @@ class CookieSessions:
             for k in [k for k, s in self._sessions.items() if s["who"] == who]:
                 del self._sessions[k]
 
-    @staticmethod
-    def _secure(request: Request) -> bool:
-        return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    def _secure(self, request: Request) -> bool:
+        """Is the browser on HTTPS? A proxy may forget to say so (X-Forwarded-Proto); then the page's origin does, or the
+        address it asked for when that is the https one of --public-url."""
+        h = request.headers
+        return (request.url.scheme == "https" or h.get("x-forwarded-proto") == "https" or origin_of(h.get("origin", "")).startswith("https://")
+                or (self.public_url.startswith("https://") and origin_of("https://" + h.get("host", "")) == origin_of(self.public_url)))
 
-    def _cookie(self, resp, request: Request, who: str):
-        resp.set_cookie(COOKIE, self._start(who), max_age=SESSION_TTL, httponly=True, samesite="lax", secure=self._secure(request), path="/")
+    def _cookie(self, resp, request: Request, who: str, mark: str = ""):
+        resp.set_cookie(COOKIE, self._start(who, mark), max_age=SESSION_TTL, httponly=True, samesite="lax", secure=self._secure(request), path="/")
         return resp
+
+
+def ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def password_mark(u: dict) -> str:
+    return _token_hash(u["hash"])[:16]
 
 
 class AccountsAuth(CookieSessions):
@@ -95,18 +113,33 @@ class AccountsAuth(CookieSessions):
 
     # ---- who ----
     def resolve(self, request: Request) -> User | None:
-        email = self._who(request)
-        u = self.accounts.get(email) if email else None   # looked up each time: a removed or changed account takes effect at once
-        if not u:
+        s = self._session(request)
+        u = self.accounts.get(s["who"]) if s else None   # looked up each time: a removed or changed account takes effect at once
+        if not u or s.get("mark") != password_mark(u):
             return None
-        return User(u["id"], u["code"], u["name"], u["role"], must_change=bool(u.get("must_change")))
+        return self._user(u)
+
+    @staticmethod
+    def _user(u: dict) -> User:
+        return User(u["id"], u["code"], u["name"], u["role"], must_change=bool(u.get("must_change")), also=tuple(u.get("also") or ()))
+
+    def people(self) -> list[User]:
+        """Everybody who can sign in (for Serve.warnings)."""
+        return [self._user(u) for u in self.accounts.users()]
 
     # ---- throttling ----
     def _slowed(self, table: dict, key: str, limit: int, window: float) -> bool:
         now = time.time()
         with self._lock:
-            table[key] = [t for t in table[key] if now - t < window]
-            return len(table[key]) >= limit
+            if len(table) > MAX_TRACKED:
+                for k in [k for k, ts in table.items() if not ts or now - ts[-1] >= window]:
+                    del table[k]
+            recent = [t for t in table.get(key, ()) if now - t < window]
+            if recent:
+                table[key] = recent
+            else:
+                table.pop(key, None)
+            return len(recent) >= limit
 
     def _note(self, table: dict, key: str) -> None:
         with self._lock:
@@ -114,9 +147,6 @@ class AccountsAuth(CookieSessions):
 
     # ---- routes ----
     def install_routes(self, app: FastAPI) -> None:
-        def ip(request: Request) -> str:
-            return request.client.host if request.client else "?"
-
         @app.get("/auth/login")
         def page():
             return FileResponse(STATIC / "login.html")
@@ -135,10 +165,12 @@ class AccountsAuth(CookieSessions):
             if not u:
                 for k in keys:
                     self._note(self._fails, k)
+                log.warning("failed sign-in from %s", ip(request))   # never what was typed: people type passwords in the wrong box
                 return JSONResponse({"detail": "Wrong email or password."}, status_code=401)
             for k in keys:
                 self._fails.pop(k, None)
-            return self._cookie(JSONResponse({"ok": True, "must_change": bool(u.get("must_change"))}), request, u["email"])
+            log.info("%s signed in from %s", u["code"], ip(request))
+            return self._cookie(JSONResponse({"ok": True, "must_change": bool(u.get("must_change"))}), request, u["email"], password_mark(u))
 
         @app.post("/auth/logout")
         def logout(request: Request):
@@ -153,13 +185,17 @@ class AccountsAuth(CookieSessions):
             if user is None:
                 raise HTTPException(401, "sign in first")
             email = next((u["email"] for u in self.accounts.users() if u["id"] == user.id), "")
+            if self._slowed(self._fails, f"p:{email}", MAX_FAILS, FAIL_WINDOW):
+                raise HTTPException(429, "Too many tries. Wait a few minutes.")
             if not self.accounts.verify(email, str(body.get("current") or "")):
+                self._note(self._fails, f"p:{email}")
                 raise HTTPException(403, "The current password is wrong.")
             try:
                 self.accounts.set_password(email, str(body.get("new") or ""), must_change=False)
             except ValueError as e:
                 raise HTTPException(400, str(e))
-            return {"ok": True}
+            self._end_all(email)   # whoever else was signed in with the old password is out; this browser goes on
+            return self._cookie(JSONResponse({"ok": True}), request, email, password_mark(self.accounts.get(email)))
 
         @app.post("/auth/forgot")
         def forgot(request: Request, body: dict = Body(...)):
@@ -173,7 +209,11 @@ class AccountsAuth(CookieSessions):
             self._note(self._asked, f"i:{ip(request)}")
 
             def work():
-                tok = self.accounts.make_reset(email)
+                try:
+                    tok = self.accounts.make_reset(email)
+                except (fsio.Unreadable, OSError) as e:
+                    log.error("no reset link was made: %s", e)
+                    return
                 if not tok:
                     return
                 link = f"{self.public_url}/auth/login?token={tok}"
@@ -203,7 +243,8 @@ class AccountsAuth(CookieSessions):
 
 
 # ---------------- the scheduler's Google sign-in ----------------
-STATE_COOKIE = "an_state"
+STATE_COOKIE, NEXT_COOKIE = "an_state", "an_next"
+PAGE_RE = re.compile(r"/annotate(/report)?(\?[^\s\\\x00-\x1f]{0,300})?")   # where a sign-in may lead back to
 ROLE_MAP = {"ANNOTATOR": "annotator", "ADMIN": "admin"}
 
 
@@ -216,26 +257,33 @@ class SchedulerAuth(CookieSessions):
                                  carries the same state as `nonce`; it is accepted once, for this browser only, and only
                                  for the roles ANNOTATOR and ADMIN. Then a session cookie of our own starts.
     The callback address comes from --public-url, never from the request, and a return address that is not ours is never used.
+
+    The scheduler's token says who someone is (its user id, name, role), not which annotator code they have: that comes from
+    `directory` (its `users`), looked up on every request like everything else in it. Without a code there, the id is the code.
     """
     login_url = "/auth/login"
     public_paths = ("/auth/login", "/auth/callback", "/auth/config")
     allowed_when_must_change = ()
 
-    def __init__(self, settings, public_url: str, verifier=None):
+    def __init__(self, settings, public_url: str, verifier=None, directory=None):
         from tools.jwtlite import Verifier
         super().__init__()
-        self.settings, self.public_url = settings, public_url.rstrip("/")
+        self.settings, self.public_url, self.directory = settings, origin_of(public_url), directory   # an origin, as the scheduler writes `aud`
         self.verifier = verifier or Verifier(settings.secret, self.public_url)
         self._users: dict[str, User] = {}
 
     def resolve(self, request: Request) -> User | None:
-        who = self._who(request)
-        return self._users.get(who) if who else None
+        s = self._session(request)
+        u = self._users.get(s["who"]) if s else None
+        known = self.directory.users.get(u.id) if u and self.directory else None
+        if not known:
+            return u
+        code = str(known.get("code") or "")
+        return replace(u, code=code if CODE_RE.fullmatch(code) else u.code, name=str(known.get("name") or u.name)[:80])
 
     def install_routes(self, app: FastAPI) -> None:
         from fastapi.responses import PlainTextResponse, RedirectResponse
         from urllib.parse import quote
-        from tools.auth import CODE_RE
         from tools.jwtlite import Invalid
         import hashlib
 
@@ -244,10 +292,15 @@ class SchedulerAuth(CookieSessions):
             return {"reset": False}
 
         @app.get("/auth/login")
-        def login(request: Request):
+        def login(request: Request, next: str = ""):
             state = secrets.token_urlsafe(24)
             resp = RedirectResponse(f"{self.settings.url}/annotator/launch?return={quote(self.public_url + '/auth/callback', safe='')}&state={state}")
-            resp.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, samesite="lax", secure=self._secure(request), path="/auth")
+            opts = {"max_age": 600, "httponly": True, "samesite": "lax", "secure": self._secure(request), "path": "/auth"}
+            resp.set_cookie(STATE_COOKIE, state, **opts)
+            if PAGE_RE.fullmatch(next):   # the recording they were on; a page of ours and nothing else
+                resp.set_cookie(NEXT_COOKIE, quote(next, safe="/?=&%"), **opts)
+            else:
+                resp.delete_cookie(NEXT_COOKIE, path="/auth")
             return resp
 
         @app.get("/auth/callback")
@@ -270,8 +323,11 @@ class SchedulerAuth(CookieSessions):
                 code = "u" + hashlib.sha1(uid.encode()).hexdigest()[:20]
             who = f"scheduler:{uid}"
             self._users[who] = User(uid, code, str(claims.get("name") or claims.get("email") or uid)[:80], role)
-            resp = RedirectResponse("/annotate")
-            resp.delete_cookie(STATE_COOKIE, path="/auth")
+            log.info("%s signed in from %s", code, ip(request))
+            back = unquote(request.cookies.get(NEXT_COOKIE, ""))
+            resp = RedirectResponse(back if PAGE_RE.fullmatch(back) else "/annotate")
+            for c in (STATE_COOKIE, NEXT_COOKIE):
+                resp.delete_cookie(c, path="/auth")
             return self._cookie(resp, request, who)
 
         @app.post("/auth/logout")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,8 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeOverlap, make_session
 from tests.test_pilot import build
 from tools import annotate, auth as A
-from tools.serve import Directory, Serve
+from tools.progress import Progress
+from tools.serve import Directory, FileDirectory, Serve
 
 
 class HeaderAuth:
@@ -64,6 +66,13 @@ def rec(tmp_path):
     return root
 
 
+def test_a_recording_that_cannot_be_read_is_listed_for_admins_only(rec):
+    (rec / "S1" / "session.json").write_text("{")
+    c = client(rec)
+    listed = lambda who: [(s["id"], s.get("broken", False)) for s in c.get("/api/annotate/sessions", headers=as_(c, who)).json()]
+    assert listed("boss") == [("S2", False), ("S1", True)] and listed("u3") == [("S2", False)]    # who may open it stands in that very file
+
+
 # ---------------- the login gate ----------------
 def test_nothing_is_served_without_a_user(rec):
     c = client(rec)
@@ -113,7 +122,7 @@ def test_nobody_opens_a_recording_they_spoke_in(rec):
         assert c.get("/api/annotate/s/S1", headers=h).status_code == 403
         assert c.get("/api/annotate/s/S1/audio/spk1", headers=h).status_code == 403
         assert c.get("/api/annotate/s/S1/peaks/spk1", headers=h).status_code == 403
-        assert c.put("/api/annotate/s/S1/transcript", headers=h, json={"rev": 0, "segments": [seg()]}).status_code == 403
+        assert c.put("/api/annotate/s/S1/transcript", headers=h, json={"rev": 0, "segments": [seg()], "as": who}).status_code == 403
     h = as_(c, "u3")
     assert {s["id"] for s in c.get("/api/annotate/sessions", headers=h).json()} == {"S1", "S2"}
     assert c.get("/api/annotate/s/S1", headers=h).status_code == 200
@@ -292,7 +301,7 @@ def test_the_pilot_time_log_names_the_signed_in_annotator(tmp_path):
     assert [r.split(",")[:3] for r in rows[1:]] == [["r1", "P1", "transcription"], ["r2", "P1", "transcription"]]
     assert [r.split(",")[-1] for r in rows] == ["role", "primary", "independent"]   # the second annotator's role, as pilot-report names it
     # somebody with no assignment, or one who spoke in the recording, cannot log time on it
-    assert c.post("/api/pilot/s/S1/timelog", headers=as_(c, "boss"), json={"task": "qa", "minutes": 1}).status_code == 404
+    assert c.post("/api/pilot/s/S1/timelog", headers=as_(c, "boss"), json={"task": "qa", "minutes": 1, "as": "boss"}).status_code == 404
 
 
 def test_an_unassigned_user_cannot_open_the_pilot_recording(tmp_path):
@@ -302,7 +311,7 @@ def test_an_unassigned_user_cannot_open_the_pilot_recording(tmp_path):
     c2 = TestClient(annotate.make_serve_app(rec, Serve(HeaderAuth({"u9": other}), Directory(d), pilot_dir), ))
     assert c2.get("/api/annotate/s/S1", headers={"x-user": "u9"}).status_code == 404
     assert c2.get("/api/annotate/sessions", headers={"x-user": "u9"}).json() == []
-    assert c2.post("/api/pilot/s/S1/timelog", headers={"x-user": "u9"}, json={"task": "qa", "minutes": 1}).status_code == 404
+    assert c2.post("/api/pilot/s/S1/timelog", headers={"x-user": "u9"}, json={"task": "qa", "minutes": 1, "as": "u9"}).status_code == 404
     # an admin has no pilot workspace of their own: they get the plain page, never somebody's pilot work
     r = c.get("/api/annotate/s/S1", headers=as_(c, "boss"))
     assert r.status_code == 200 and "pilot" not in r.json()
@@ -364,3 +373,217 @@ def test_a_local_run_keeps_its_old_behaviour(rec):
     assert c.put("/api/annotate/s/S2/transcript", json={"rev": 0, "segments": [seg()]}).json() == {"rev": 1}
     assert (rec / "S2" / "aligned" / "transcript.json").is_file()
     assert "annotator" not in json.loads((rec / "S2" / "aligned" / "transcript.json").read_text())
+
+
+def test_a_stale_page_is_told_that_somebody_else_signed_in_even_where_they_may_not_go(rec):
+    """The next user of the browser spoke in S1, so S1 is closed to them. "Not found" would send r1 looking for the wrong problem."""
+    c = client(rec)
+    r = c.put("/api/annotate/s/S1/transcript", headers=as_(c, "u1"), json={"rev": 0, "segments": [seg()], "as": "r1"})
+    assert r.status_code == 409 and r.json()["detail"]["reason"] == "other_user"
+
+
+# ---------------- one person, several ids ----------------
+def manual(root: Path, name: str, speaker: str) -> Path:
+    s = make_session(root, name)
+    meta = json.loads((s / "session.json").read_text())
+    meta["devices"]["spk1"]["speaker_id"] = speaker
+    (s / "session.json").write_text(json.dumps(meta))
+    return s
+
+
+def test_a_speaker_is_recognised_under_each_of_their_ids(tmp_path):
+    """A recording started by hand names its speakers by three letters, a scheduled one by the scheduler's user id."""
+    root = tmp_path / "rec"
+    manual(root, "M1", "CHI")
+    manual(root, "M2", "chi")
+    manual(root, "M3", "DAI")
+    for users, directory in (({"u3": A.User("u3", "r1", "Chie", also=("CHI",))}, None), ({"u3": USERS["u3"]}, {"users": {"u3": {"code": "r1", "also": ["CHI"]}}}),
+                             ({"r1": A.User("r1", "r1", "Chie")}, {"users": {"CHI": {"code": "r1"}}})):    # an account made without --id
+        c = TestClient(annotate.make_serve_app(root, Serve(HeaderAuth(users), Directory(directory)), FakeOverlap))
+        who = {"x-user": next(iter(users))}
+        assert [s["id"] for s in c.get("/api/annotate/sessions", headers=who).json()] == ["M3"]
+        assert [c.get(f"/api/annotate/s/{s}", headers=who).status_code for s in ("M1", "M2", "M3")] == [403, 403, 200]
+
+
+def test_an_assignment_may_name_the_person_by_id_or_by_code(rec):
+    for name in ("u3", "r1"):
+        c = client(rec, {"users": {"u3": {"code": "r1"}}, "assignments": [{"id": "a1", "session": "S2", "user": name}]})
+        assert [s["id"] for s in c.get("/api/annotate/sessions", headers=as_(c, "u3")).json()] == ["S2"], name
+        assert c.get("/api/annotate/sessions", headers=as_(c, "u4")).json() == []
+
+
+def test_two_names_for_one_person_are_not_two_annotators():
+    pilot = lambda *who: {"users": {"u3": {"code": "r1"}}, "assignments": [{"id": str(i), "session": "S1", "user": u, "role": r, "pilot_id": "P1"} for i, (u, r) in enumerate(who)]}
+    with pytest.raises(SystemExit, match="someone else"):
+        Directory(pilot(("u3", "primary"), ("r1", "second")))
+    Directory(pilot(("u3", "primary"), ("r1", "primary")))            # the same primary, named twice
+    with pytest.raises(SystemExit, match="two different primary"):
+        Directory(pilot(("u3", "primary"), ("u4", "primary")))
+
+
+@pytest.mark.parametrize("doc, why", [
+    ([], "one JSON object"), ({"users": [{"id": "u3"}]}, "one JSON object"), ({"assignments": {"a1": {}}}, "one JSON object"),
+    ({"assignments": ["S1"]}, "must be an object"), ({"users": {"u3": "r1"}}, "must be an object"),
+    ({"assignments": [{"id": "a", "session": "S1", "user": "u3", "due": "31.12.2026"}]}, "due must be a date"),
+    ({"assignments": [{"id": "a", "session": s, "user": "u3"} for s in ("S1", "S2")]}, "have the id 'a'"),
+    ({"users": {"u3": {"code": "r1"}, "u4": {"code": "R1"}}}, "share the code"),
+])
+def test_a_mistake_in_the_assignments_is_said_and_never_skipped(doc, why):
+    with pytest.raises(SystemExit, match=why):
+        Directory(doc)
+
+
+# ---------------- the assignments file while the server runs ----------------
+def later(f: Path) -> None:
+    os.utime(f, (f.stat().st_mtime + 5,) * 2)
+
+
+def test_the_assignments_file_is_read_again_when_it_changes(rec, tmp_path, monkeypatch):
+    monkeypatch.setattr(FileDirectory, "CHECK_EVERY", 0)
+    f = tmp_path / "assign.json"
+    assign = lambda *sessions: (f.write_text(json.dumps({"assignments": [{"id": s, "session": s, "user": "r1"} for s in sessions]})), later(f))
+    assign("S1")
+    c = TestClient(annotate.make_serve_app(rec, Serve(HeaderAuth(USERS), Directory.load(f)), FakeOverlap))
+    seen = lambda: {s["id"] for s in c.get("/api/annotate/sessions", headers=as_(c, "u3")).json()}
+    warned = lambda: c.get("/api/annotate/report", headers=as_(c, "boss")).json()["warnings"]
+    assert seen() == {"S1"} and warned() == []
+    assign("S1", "S2")
+    assert seen() == {"S1", "S2"}
+    f.write_text('{"assignments": [')                                 # an editor's half-written file, or a mistake
+    assert seen() == {"S1", "S2"} and "last good one" in warned()[0]
+    f.unlink()
+    assert seen() == {"S1", "S2"}
+    f.write_bytes(b"\xef\xbb\xbf" + json.dumps({"assignments": []}).encode())       # as Windows' Notepad saves it
+    assert seen() == set() and warned() == []                         # an empty list means nobody has anything, as at startup
+
+
+# ---------------- what the setup gets wrong ----------------
+def test_the_admin_is_told_which_assignments_cannot_work(rec, tmp_path):
+    (tmp_path / "PILOT" / "P2").mkdir(parents=True)
+    auth = HeaderAuth(USERS)
+    auth.people = lambda: list(USERS.values())
+    a = lambda i, s, u, **kw: {"id": i, "session": s, "user": u, **kw}
+    serve = Serve(auth, Directory({"assignments": [a("ok", "S2", "r1"), a("spoke", "S1", "u1"), a("gone", "S9", "r1"), a("who", "S2", "nobody"),
+                                                   a("pid", "S2", "r2", pilot_id="P2")]}), tmp_path / "PILOT")
+    c = TestClient(annotate.make_serve_app(rec, serve, FakeOverlap))
+    w = {x.split()[1]: x for x in c.get("/api/annotate/report", headers=as_(c, "boss")).json()["warnings"]}
+    assert set(w) == {"spoke", "gone", "who", "pid"}
+    assert "spoke in the recording" in w["spoke"] and "no recording folder" in w["gone"] and "no account" in w["who"] and "vad.json is missing" in w["pid"]
+    assert c.get("/api/annotate/report", headers=as_(c, "u3")).status_code == 403
+
+
+def test_work_saved_before_somebody_had_a_code_is_pointed_out(rec):
+    c = client(rec, {"assignments": [{"id": "a", "session": "S2", "user": "u3"}]})
+    (rec / "S2" / "aligned" / "transcript_u3.json").write_text("{}")
+    serve = Serve(HeaderAuth(USERS), Directory({"users": {"u3": {"code": "r1"}}, "assignments": [{"id": "a", "session": "S2", "user": "u3"}]}))
+    assert ["rename it to transcript_r1.json" in w for w in serve.warnings(rec)] == [True]
+
+
+@pytest.mark.parametrize("closed", ["S2", "S2/aligned"])
+def test_a_folder_the_server_may_not_enter_stops_neither_the_start_nor_the_report(rec, monkeypatch, closed):
+    """Before Python 3.14 even Path.exists() raises there."""
+    shut = (rec / closed).parts
+
+    def guard(name):
+        real = getattr(Path, name)
+
+        def ask(self, *a, **kw):
+            if self.parts[:len(shut)] == shut and len(self.parts) > len(shut):
+                raise PermissionError(13, "Permission denied")
+            return real(self, *a, **kw)
+        monkeypatch.setattr(Path, name, ask)
+    c = client(rec, {"users": {"u3": {"code": "r1"}}, "assignments": [{"id": "a", "session": "S2", "user": "u3"}, {"id": "b", "session": "S9", "user": "u3"}]})
+    for name in ("stat", "exists", "is_file", "open", "read_text", "read_bytes"):
+        guard(name)
+    r = c.get("/api/annotate/report", headers=as_(c, "boss"))
+    assert r.status_code == 200
+    w = {x.split()[1]: x for x in r.json()["warnings"]}
+    assert "no recording folder" in w["b"] and ("Permission denied" in w["a"] if closed == "S2" else "a" not in w)
+
+
+# ---------------- the work is safe when the bookkeeping is not ----------------
+@pytest.mark.parametrize("bad", [{"minutes": float("nan")}, {"sent": "yesterday"}, {"segments": 10**400}, {"updated": "1"}], ids=str)
+def test_progress_with_an_impossible_number_comes_back_from_its_backup(rec, tmp_path, bad):
+    progress = Progress(tmp_path / "state")
+    for done in (1, 2):
+        progress.record({"id": "a", "user": "u3"}, segments=5, done=done)
+    doc = json.loads(progress.path.read_text())
+    doc["a"].update(bad)
+    progress.path.write_text(json.dumps(doc))
+    serve = Serve(HeaderAuth(USERS), Directory({"assignments": [{"id": "a", "session": "S2", "user": "u3"}]}), None, progress)
+    c = TestClient(annotate.make_serve_app(rec, serve, FakeOverlap))
+    assert [s["id"] for s in c.get("/api/annotate/sessions", headers=as_(c, "u3")).json()] == ["S2"]
+    r = c.get("/api/annotate/report", headers=as_(c, "boss"))
+    assert r.status_code == 200 and [(x["segments"], x["done"]) for x in r.json()["rows"]] == [(5, 1)]
+
+
+def test_a_save_succeeds_when_its_progress_cannot_be_recorded(rec, tmp_path, monkeypatch):
+    serve = Serve(HeaderAuth(USERS), Directory({"assignments": [{"id": "a1", "session": "S2", "user": "u3"}]}), None, Progress(tmp_path / "state"))
+    c = TestClient(annotate.make_serve_app(rec, serve, FakeOverlap))
+    put = lambda rev, text: c.put("/api/annotate/s/S2/transcript", headers=as_(c, "u3"), json={"rev": rev, "writer": "w", "segments": [seg(text=text)], "as": "r1"})
+    assert put(0, "一").json() == {"rev": 1} and serve.progress.get("a1")["done"] == 1
+    monkeypatch.setattr(Progress, "_save", lambda self, doc: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    r = put(1, "二")
+    assert r.status_code == 200 and r.json() == {"rev": 2}             # an error here would make the page save the same thing for ever
+    r = c.post("/api/annotate/s/S2/done", headers=as_(c, "u3"), json={"done": True, "as": "r1"})
+    assert r.status_code == 503 and "try again" in r.json()["detail"]  # but "done" is nothing but that record: it must not look done
+
+
+def test_an_assignment_that_changed_hands_does_not_show_the_earlier_annotators_text(tmp_path):
+    rec, pilot_dir, d = pilot_world(tmp_path)
+    c = client(rec, d, pilot_dir, validate=lambda doc: [])
+    h3, h4 = as_(c, "u3"), as_(c, "u4")
+    turns = c.get("/api/annotate/s/S1", headers=h3).json()["transcript"]["segments"]
+    assert c.put("/api/annotate/s/S1/transcript", headers=h3, json={"rev": 0, "writer": "w", "segments": turns, "as": "r1"}).status_code == 200
+    d["assignments"] = [{"id": "a9", "session": "S1", "user": "u4", "role": "primary", "pilot_id": "P1"}]
+    c = client(rec, d, pilot_dir, validate=lambda doc: [])
+    r = c.get("/api/pilot/s/S1/qa", headers=h4)
+    assert r.status_code == 409 and "Nothing of yours" in r.json()["detail"]
+
+
+# ---------------- the edge of the server ----------------
+def test_a_monitor_can_ask_without_a_login(rec):
+    c = client(rec)
+    assert c.get("/healthz").json() == {"ok": True}
+    rec.rename(rec.with_name("unmounted"))
+    assert c.get("/healthz").status_code == 503
+
+
+def test_answers_carry_the_headers_that_keep_other_sites_out(rec):
+    c = client(rec)
+    r = c.get("/annotate", headers=as_(c, "u3"))
+    assert (r.headers["x-frame-options"], r.headers["x-content-type-options"], r.headers["referrer-policy"]) == ("DENY", "nosniff", "same-origin")
+    assert c.get("/api/annotate/sessions", headers=as_(c, "u3")).headers["cache-control"] == "no-store"
+
+
+def test_a_body_that_is_far_too_large_is_refused_before_it_is_read(rec):
+    c = client(rec)
+    h = {**as_(c, "u3"), "content-type": "application/json"}
+    for size in (str(A.MAX_BODY + 1), "x"):
+        assert c.put("/api/annotate/s/S2/transcript", headers={**h, "content-length": size}, content=b"{}").status_code == 413, size
+
+
+def test_a_proxy_that_changes_the_host_header_is_no_cross_site_request(rec):
+    """nginx sends its own name for the upstream as Host unless told otherwise; --public-url then says who we are."""
+    app = annotate.make_serve_app(rec, Serve(HeaderAuth(USERS), Directory()), FakeOverlap, public_url="https://annotate.example")
+    c = TestClient(app, base_url="http://127.0.0.1:8765")
+    put = lambda origin: c.put("/api/annotate/s/S2/transcript", headers={"x-user": "u3", "origin": origin}, json={"rev": 0, "writer": "w", "segments": [seg()], "as": "r1"}).status_code
+    assert put("https://annotate.example") == 200
+    for origin in ("https://evil.example", "http://annotate.example", "https://annotate.example.evil.example", "https://annotate.example:444", "null"):
+        assert put(origin) == 403, origin
+
+
+@pytest.mark.parametrize("url, origin", [("", ""), ("https://annotate.lab.example/", "https://annotate.lab.example"), ("HTTPS://Annotate.Lab.Example:443", "https://annotate.lab.example"),
+                                         ("http://127.0.0.1:8765", "http://127.0.0.1:8765"), ("https://lab.example:8443", "https://lab.example:8443")])
+def test_the_public_address_is_kept_as_a_browser_writes_it(url, origin):
+    assert A.public_origin(url) == origin
+
+
+def test_the_report_names_people_by_their_account_and_the_code_on_their_files(rec):
+    """An assignment may name somebody by the scheduler's id, while their file carries the code of their account."""
+    auth = HeaderAuth(USERS)
+    auth.people = lambda: list(USERS.values())
+    serve = Serve(auth, Directory({"users": {"u4": {"name": "Dai from the file"}}, "assignments": [{"id": u, "session": "S2", "user": u} for u in ("u3", "r2", "u9")]}))
+    c = TestClient(annotate.make_serve_app(rec, serve, FakeOverlap))
+    rows = {r["id"]: (r["code"], r["name"]) for r in c.get("/api/annotate/report", headers=as_(c, "boss")).json()["rows"]}
+    assert rows == {"u3": ("r1", USERS["u3"].name), "r2": ("r2", USERS["u4"].name), "u9": ("u9", "u9")}       # nobody has the id u9: as it is written
